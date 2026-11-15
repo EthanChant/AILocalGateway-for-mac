@@ -1,0 +1,428 @@
+import Foundation
+
+public enum GatewayError: LocalizedError {
+    case portInUse(UInt16)
+
+    public var errorDescription: String? {
+        switch self {
+        case .portInUse(let port): return "Port \(port) is already in use by another program"
+        }
+    }
+}
+
+/// The gateway: an OpenAI-compatible HTTP API that answers each request with one `claude --print` call.
+public final class Gateway: @unchecked Sendable {
+    public let keys: KeyStore
+    public let log: LogStore
+
+    private let lock = NSLock()
+    private var catalogValue: ModelCatalog
+    private var cliValue: URL?
+    private var server: HTTPServer?
+    private var requests = 0
+    private let sessions = SessionStore()
+    /// Called if the server stops by itself after starting (for example, the network stack fails).
+    public var onFailure: (@Sendable (String) -> Void)?
+
+    public init(keys: KeyStore, log: LogStore, catalog: ModelCatalog = ModelCatalog()) {
+        self.keys = keys
+        self.log = log
+        self.catalogValue = catalog
+    }
+
+    public var catalog: ModelCatalog {
+        get { lock.withLock { catalogValue } }
+        set { lock.withLock { catalogValue = newValue } }
+    }
+
+    /// The `claude` executable. Looked up on first use if not set.
+    public var cliPath: URL? {
+        get { lock.withLock { cliValue } }
+        set { lock.withLock { cliValue = newValue } }
+    }
+
+    /// Chat requests handled since launch.
+    public var requestCount: Int { lock.withLock { requests } }
+
+    // MARK: Lifecycle
+
+    public func start(port: UInt16, lanAccess: Bool) async throws {
+        await stop()
+        // Binding can succeed next to a listener on another address, so check that nothing answers first.
+        guard !Self.isServing(port: port) else { throw GatewayError.portInUse(port) }
+        let server = HTTPServer { [weak self] request, writer in
+            await self?.handle(request, writer)
+        }
+        server.onFailure = { [weak self] error in
+            self?.log.error("The server stopped: \(error.localizedDescription)")
+            self?.onFailure?(error.localizedDescription)
+        }
+        try await server.start(port: port, loopbackOnly: !lanAccess)
+        lock.withLock { self.server = server }
+        if lanAccess {
+            log.info("Listening on port \(port): this Mac needs no key, devices on the network need an API key")
+        } else {
+            log.info("Listening on http://127.0.0.1:\(port) (this Mac only)")
+        }
+    }
+
+    public func stop() async {
+        let server = lock.withLock { () -> HTTPServer? in
+            defer { self.server = nil }
+            return self.server
+        }
+        guard let server else { return }
+        await server.stop()
+        RunningProcesses.shared.terminateAll()
+        log.info("Gateway stopped")
+    }
+
+    /// True when something accepts TCP connections on the port on this Mac.
+    public static func isServing(port: UInt16) -> Bool {
+        let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        return withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+    }
+
+    // MARK: Routing
+
+    func handle(_ request: HTTPRequest, _ writer: ResponseWriter) async {
+        if let refusal = accessRefusal(for: request) {
+            log.warning("Refused \(request.method) \(request.path) from \(request.remote): \(refusal.reason)")
+            await writer.respond(status: refusal.status, body: OpenAIResponse.error(refusal.message, type: "invalid_request_error", code: refusal.code))
+            return
+        }
+        // Clients often forget the /v1 prefix or add a trailing slash; accept both.
+        var path = request.path
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        if path == "/chat/completions" || path == "/models" { path = "/v1" + path }
+
+        switch (request.method, path) {
+        case ("GET", "/health"), ("GET", "/"):
+            await writer.respond(status: 200, body: jsonData(["status": "ok", "model": catalog.defaultVariant.id]))
+        case ("GET", "/v1/models"):
+            let created = Int(Date().timeIntervalSince1970)
+            let models = catalog.variants.map { ["id": $0.id, "object": "model", "created": created, "owned_by": "anthropic"] as JSONObject }
+            await writer.respond(status: 200, body: jsonData(["object": "list", "data": models]))
+        case ("POST", "/v1/chat/completions"):
+            await chat(request, writer)
+        default:
+            await writer.respond(status: 404, body: OpenAIResponse.error(
+                "Unknown endpoint \(request.method) \(request.path). The base URL should end in /v1.",
+                type: "invalid_request_error", code: "not_found"))
+        }
+    }
+
+    private struct Refusal {
+        var status: Int
+        var message: String
+        var code: String
+        var reason: String
+    }
+
+    /// Requests from this Mac pass freely. Network devices need an API key, and so do web pages:
+    /// without this, any site open in a browser on this Mac could use the gateway.
+    private func accessRefusal(for request: HTTPRequest) -> Refusal? {
+        let fromNetwork = !request.remote.isLoopback
+        let fromWebPage = request.header("origin").map(Self.isWebPageOrigin) ?? false
+        guard fromNetwork || fromWebPage else { return nil }
+        var sent = request.header("authorization") ?? ""
+        if sent.lowercased().hasPrefix("bearer ") { sent = String(sent.dropFirst(7)) }
+        sent = sent.trimmingCharacters(in: .whitespaces)
+        if keys.isValid(sent) { return nil }
+        return fromNetwork
+            ? Refusal(status: 401, message: "Invalid API key", code: "invalid_api_key", reason: "missing or wrong API key")
+            : Refusal(status: 403, message: "Requests from web pages need an API key", code: "origin_not_allowed",
+                      reason: "web page origin \(request.header("origin") ?? "") without an API key")
+    }
+
+    /// True for a browser page on some website. Local pages and browser extensions don't count.
+    static func isWebPageOrigin(_ origin: String) -> Bool {
+        guard let url = URL(string: origin), let scheme = url.scheme?.lowercased() else { return true }  // e.g. "null"
+        guard scheme == "http" || scheme == "https" else { return false }
+        let host = (url.host ?? "").lowercased()
+        return !(host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" || host.hasSuffix(".localhost"))
+    }
+
+    // MARK: Chat completions
+
+    private func chat(_ request: HTTPRequest, _ writer: ResponseWriter) async {
+        guard let body = (try? JSONSerialization.jsonObject(with: request.body)) as? JSONObject else {
+            await writer.respond(status: 400, body: OpenAIResponse.error("Invalid JSON body", type: "invalid_request_error", code: "invalid_json"))
+            return
+        }
+        guard var messages = body["messages"] as? [JSONObject], !messages.isEmpty else {
+            await writer.respond(status: 400, body: OpenAIResponse.error("`messages` must be a non-empty list", type: "invalid_request_error", code: "invalid_messages"))
+            return
+        }
+        lock.withLock { requests += 1 }
+
+        // Optional memory for clients that send only the newest turn.
+        let sessionID = body["session_id"] as? String ?? request.header("x-session-id")
+        if let sessionID { messages = sessions.messages(for: sessionID) + messages }
+
+        let toolChoice = body["tool_choice"]
+        var tools = body["tools"] as? [Any]
+        if tools?.isEmpty == true || toolChoice as? String == "none" { tools = nil }
+        let format = body["response_format"] as? JSONObject
+        let formatType = format?["type"] as? String
+        let jsonMode = formatType == "json_object" || formatType == "json_schema"
+        let built = PromptBuilder.build(
+            messages: messages, tools: tools, toolChoice: toolChoice, jsonMode: jsonMode,
+            jsonSchema: (format?["json_schema"] as? JSONObject)?["schema"]
+        )
+
+        let catalog = self.catalog
+        let requested = body["model"] as? String
+        let variant = catalog.variant(named: requested) ?? catalog.defaultVariant
+        let effort = catalog.effort(for: variant, reasoningEffort: body["reasoning_effort"] as? String)
+        let model = requested ?? variant.id  // echo the client's own name back
+        let streaming = body["stream"] as? Bool ?? false
+        let includeUsage = (body["stream_options"] as? JSONObject)?["include_usage"] as? Bool ?? false
+
+        guard let executable = cliPath ?? ClaudeCLI.locate() else {
+            log.error("Claude Code isn't installed: the `claude` command was not found")
+            await writer.respond(status: 503, body: OpenAIResponse.error(
+                "Claude Code isn't installed. Open Claude Gateway to install it.", type: "server_error", code: "claude_cli_missing"))
+            return
+        }
+        cliPath = executable
+
+        // The client talks to the model, not to Claude Code: --system-prompt replaces Claude Code's own prompt
+        // with the client's (empty if it sent none), --tools "" removes every Claude Code tool, and the other
+        // flags keep this Mac's settings, CLAUDE.md files, skills, MCP servers and saved sessions out.
+        var arguments = [
+            "--print", "--model", variant.cliName, "--system-prompt", built.system,
+            "--setting-sources", "", "--disable-slash-commands", "--strict-mcp-config", "--no-session-persistence",
+            "--tools", "", "--effort", effort, "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+        ]
+        if !built.images.isEmpty { arguments += ["--input-format", "stream-json"] }
+        let invocation = CLIInvocation(
+            executable: executable, arguments: arguments,
+            input: PromptBuilder.cliInput(for: built)
+        )
+
+        var details = [variant.cliName, "\(effort) effort"]
+        if requested != nil && catalog.variant(named: requested) == nil { details.append("unknown model \"\(model)\", using the default") }
+        if streaming { details.append("streaming") }
+        if let tools { details.append("\(tools.count) tools") }
+        if jsonMode { details.append("JSON mode") }
+        if !built.images.isEmpty { details.append("\(built.images.count) image(s)") }
+        log.info("POST \(request.path) from \(request.remote): \(details.joined(separator: ", "))")
+
+        let context = ChatContext(
+            id: "chatcmpl-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
+            model: model, hasTools: tools != nil, jsonMode: jsonMode, includeUsage: includeUsage, started: Date(),
+            remember: { [sessions] reply in
+                guard let sessionID else { return }
+                let history = messages.filter { !["system", "developer"].contains($0["role"] as? String ?? "") }
+                sessions.store(history + [["role": "assistant", "content": reply]], for: sessionID)
+            }
+        )
+        if streaming {
+            await streamReply(invocation, context, writer)
+        } else {
+            await completeReply(invocation, context, writer)
+        }
+    }
+
+    private struct ChatContext {
+        var id: String
+        var model: String
+        var hasTools: Bool
+        var jsonMode: Bool
+        var includeUsage: Bool
+        var started: Date
+        var remember: (String) -> Void
+
+        var elapsed: String { String(format: "%.1fs", Date().timeIntervalSince(started)) }
+    }
+
+    private struct Failure {
+        var status: Int
+        var message: String
+        var type = "server_error"
+        var code = "claude_cli_error"
+
+        var body: Data { OpenAIResponse.error(message, type: type, code: code) }
+
+        /// The CLI ran but reported an error instead of a reply.
+        init(result: CLIResult) {
+            switch result.errorKind {
+            case "authentication_failed":
+                self.init(status: 503, message: "Claude Code is not signed in. Open Claude Gateway and sign in with your Claude subscription.",
+                          code: "claude_not_signed_in")
+            case "rate_limit":
+                self.init(status: 429, message: result.text, type: "rate_limit_error", code: "rate_limit_exceeded")
+            default:
+                self.init(status: 500, message: "Claude CLI failed: \(result.text.isEmpty ? "unknown error" : result.text)")
+            }
+        }
+
+        init(error: Error?) {
+            self.init(status: error is CLIError && (error as? CLIError)?.isTimeout == true ? 504 : 500,
+                      message: "Claude CLI failed: \(error?.localizedDescription ?? "it ended without a reply")")
+        }
+
+        init(status: Int, message: String, type: String = "server_error", code: String = "claude_cli_error") {
+            self.status = status
+            self.message = message
+            self.type = type
+            self.code = code
+        }
+    }
+
+    /// Non-streaming: wait for the whole reply, then answer once.
+    private func completeReply(_ invocation: CLIInvocation, _ context: ChatContext, _ writer: ResponseWriter) async {
+        var result: CLIResult?
+        var failure: Error?
+        do {
+            for try await event in ClaudeCLI.stream(invocation) {
+                if case .finished(let finished) = event { result = finished }
+            }
+        } catch {
+            failure = error
+        }
+        if Task.isCancelled {
+            log.info("Client disconnected after \(context.elapsed); stopped the request")
+            return
+        }
+        guard let result, !result.isError else {
+            let failure = result.map(Failure.init(result:)) ?? Failure(error: failure)
+            log.error("\(failure.status) after \(context.elapsed): \(failure.message)")
+            await writer.respond(status: failure.status, body: failure.body)
+            return
+        }
+        let text = context.jsonMode ? ReplyParser.stripFences(result.text) : result.text
+        let toolCalls = context.hasTools ? ReplyParser.toolCalls(in: text) : nil
+        context.remember(text)
+        logDone(context, result.usage, toolCalls)
+        await writer.respond(status: 200, body: OpenAIResponse.completion(
+            id: context.id, model: context.model, text: text, toolCalls: toolCalls, usage: result.usage))
+    }
+
+    /// Streaming: forward text as server-sent events while Claude writes.
+    private func streamReply(_ invocation: CLIInvocation, _ context: ChatContext, _ writer: ResponseWriter) async {
+        /// With tools or JSON mode the reply may have to be read whole before any of it can be sent.
+        enum Mode { case forward, undecided, hold }
+        var mode: Mode = context.jsonMode ? .hold : context.hasTools ? .undecided : .forward
+        var held = ""
+        var fullText = ""
+        var result: CLIResult?
+        var failure: Error?
+        var keepAlive: Task<Void, Never>?
+        defer { keepAlive?.cancel() }
+
+        func chunk(_ delta: JSONObject?, finish: String? = nil, usage: TokenUsage? = nil) -> Data {
+            OpenAIResponse.chunk(id: context.id, model: context.model, delta: delta, finish: finish, usage: usage)
+        }
+        // The response starts only once Claude does, so earlier failures can still use a proper HTTP status.
+        func begin() async throws {
+            guard keepAlive == nil else { return }
+            try await writer.beginStream()
+            try await writer.write(chunk(["role": "assistant", "content": ""]))
+            keepAlive = Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(15))
+                    if Task.isCancelled { break }
+                    try? await writer.write(OpenAIResponse.keepAlive)
+                }
+            }
+        }
+
+        do {
+            do {
+                for try await event in ClaudeCLI.stream(invocation) {
+                    switch event {
+                    case .started:
+                        break
+                    case .responding:
+                        try await begin()
+                    case .finished(let finished):
+                        result = finished
+                    case .text(let text):
+                        try await begin()
+                        fullText += text
+                        if mode == .forward {
+                            try await writer.write(chunk(["content": text]))
+                            continue
+                        }
+                        held += text
+                        if mode == .undecided, let first = held.first(where: { !$0.isWhitespace }) {
+                            // A tool call is a JSON object, possibly inside a code fence. Anything else is prose.
+                            if first == "{" || first == "`" {
+                                mode = .hold
+                            } else {
+                                mode = .forward
+                                try await writer.write(chunk(["content": held]))
+                            }
+                        }
+                    }
+                }
+            } catch let error as CLIError {
+                failure = error
+            }
+            if Task.isCancelled {
+                log.info("Client disconnected after \(context.elapsed); stopped the request")
+                return
+            }
+            guard let result, !result.isError else {
+                let failure = result.map(Failure.init(result:)) ?? Failure(error: failure)
+                log.error("\(failure.status) after \(context.elapsed): \(failure.message)")
+                if writer.hasResponded {
+                    try await writer.write(Data("data: ".utf8) + failure.body + Data("\n\n".utf8))
+                    try await writer.write(OpenAIResponse.done)
+                    await writer.end()
+                } else {
+                    await writer.respond(status: failure.status, body: failure.body)
+                }
+                return
+            }
+
+            try await begin()
+            var toolCalls: [ToolCall]?
+            if mode != .forward {
+                if held.isEmpty { held = result.text }
+                let text = context.jsonMode ? ReplyParser.stripFences(held) : held
+                toolCalls = context.hasTools ? ReplyParser.toolCalls(in: text) : nil
+                if let toolCalls {
+                    let calls = toolCalls.enumerated().map { index, call in call.json.merging(["index": index]) { _, new in new } }
+                    try await writer.write(chunk(["tool_calls": calls]))
+                } else if !text.isEmpty {
+                    try await writer.write(chunk(["content": text]))
+                }
+            }
+            try await writer.write(chunk([:], finish: toolCalls == nil ? "stop" : "tool_calls"))
+            if context.includeUsage { try await writer.write(chunk(nil, usage: result.usage)) }
+            try await writer.write(OpenAIResponse.done)
+            await writer.end()
+            context.remember(fullText.isEmpty ? result.text : fullText)
+            logDone(context, result.usage, toolCalls)
+        } catch {
+            // Writing failed: the client went away.
+            log.info("Client disconnected after \(context.elapsed); stopped the request")
+        }
+    }
+
+    private func logDone(_ context: ChatContext, _ usage: TokenUsage, _ toolCalls: [ToolCall]?) {
+        let calls = toolCalls.map { ", tool calls: " + $0.map(\.name).joined(separator: ", ") } ?? ""
+        log.info("200 in \(context.elapsed), \(usage.prompt) + \(usage.completion) tokens\(calls)")
+    }
+}
+
+extension CLIError {
+    var isTimeout: Bool {
+        if case .timedOut = self { return true }
+        return false
+    }
+}
