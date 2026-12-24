@@ -124,18 +124,23 @@ public enum ClaudeCLI {
         public var stderr: String
     }
 
-    /// Run a short command to completion (blocking). Used for `--version` and `auth` commands.
-    public static func runToEnd(_ executable: URL, _ arguments: [String], timeout: TimeInterval = 30) throws -> Output {
+    /// Run a short command to completion (blocking). `input` is a line or two for its standard input.
+    public static func runToEnd(_ executable: URL, _ arguments: [String], input: String? = nil, timeout: TimeInterval = 30) throws -> Output {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
         process.environment = environment()
         process.currentDirectoryURL = workingDirectory
         let stdout = Pipe(), stderr = Pipe()
-        process.standardInput = FileHandle.nullDevice
+        let stdin = input.map { _ in Pipe() }
+        process.standardInput = stdin ?? FileHandle.nullDevice
         process.standardOutput = stdout
         process.standardError = stderr
         try process.run()
+        if let stdin, let input {
+            try? stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
+            try? stdin.fileHandleForWriting.close()
+        }
         let timer = DispatchWorkItem { if process.isRunning { process.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
         // Read both pipes fully before waiting, so a chatty command can't block on a full pipe.
@@ -245,19 +250,66 @@ public enum ClaudeCLI {
         }
     }
 
-    /// Ask the CLI which model an alias ("sonnet", "opus", ...) points to now.
-    /// The CLI reports it when it starts, so it is stopped before Claude answers.
-    public static func resolveAlias(_ alias: String, executable: URL) async throws -> String {
-        let invocation = CLIInvocation(
-            executable: executable,
-            arguments: ["--print", "--model", alias, "--tools", "", "--no-session-persistence",
-                        "--output-format", "stream-json", "--verbose"],
-            input: Data("hi".utf8)
-        )
-        for try await event in stream(invocation) {
-            if case .started(let model) = event, !model.isEmpty { return model }
+    // MARK: Questions to Claude Code itself
+
+    /// Ask Claude Code for its model list: the one its own model picker shows, with each model's effort levels.
+    /// Blocks for a second or two.
+    public static func models(executable: URL) throws -> [ClaudeModel] {
+        let output = try ask("initialize", executable)
+        let models = parseModels(output.stdout)
+        guard !models.isEmpty else {
+            throw CLIError.failed(output.stderr.isEmpty ? "Claude Code did not report its models" : output.stderr)
         }
-        throw CLIError.failed("the CLI reported no model for \"\(alias)\"")
+        return models
+    }
+
+    /// Ask Claude Code how much of the subscription's limits is used. Blocks for a second or two.
+    public static func usage(executable: URL) throws -> ClaudeUsage {
+        let output = try ask("get_usage", executable)
+        guard let response = controlResponses(output.stdout).first, let usage = ClaudeUsage(response) else {
+            throw CLIError.failed(output.stderr.isEmpty ? "Claude Code did not report the usage" : output.stderr)
+        }
+        return usage
+    }
+
+    /// Send one of the requests Claude Code's SDK uses. This calls no model and uses no tokens.
+    private static func ask(_ subtype: String, _ executable: URL) throws -> Output {
+        try runToEnd(
+            executable,
+            ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+             "--setting-sources", "", "--disable-slash-commands", "--strict-mcp-config", "--no-session-persistence", "--tools", ""],
+            input: #"{"type":"control_request","request_id":"gateway","request":{"subtype":"\#(subtype)"}}"# + "\n"
+        )
+    }
+
+    static func controlResponses(_ output: String) -> [[String: Any]] {
+        output.split(whereSeparator: \.isNewline).compactMap { line in
+            guard let object = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+                  object["type"] as? String == "control_response" else { return nil }
+            return (object["response"] as? [String: Any])?["response"] as? [String: Any]
+        }
+    }
+
+    static func parseModels(_ output: String) -> [ClaudeModel] {
+        for response in controlResponses(output) {
+            guard let entries = response["models"] as? [[String: Any]] else { continue }
+            var models: [ClaudeModel] = []
+            for entry in entries {
+                // "default" only repeats one of the other models.
+                guard let alias = entry["value"] as? String, !alias.isEmpty, alias != "default" else { continue }
+                let model = ClaudeModel(
+                    alias: alias,
+                    cliName: entry["resolvedModel"] as? String ?? alias,
+                    name: entry["displayName"] as? String ?? alias,
+                    detail: entry["description"] as? String ?? "",
+                    efforts: entry["supportedEffortLevels"] as? [String] ?? [],
+                    isOlder: entry["overflow"] as? Bool ?? false
+                )
+                if !models.contains(where: { $0.id == model.id }) { models.append(model) }
+            }
+            return models
+        }
+        return []
     }
 }
 

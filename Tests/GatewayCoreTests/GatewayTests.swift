@@ -135,15 +135,14 @@ private func deltas(_ events: [String]) -> [JSONObject] {
         let (status, health) = try await server.json("/health")
         #expect(status == 200)
         #expect(health["status"] as? String == "ok")
-        #expect(health["model"] as? String == "claude-sonnet-5-5")
+        #expect(health["model"] as? String == "claude-sonnet-5-6")
 
         let (_, models) = try await server.json("/v1/models")
         let ids = (models["data"] as? [JSONObject])?.compactMap { $0["id"] as? String }
-        #expect(ids?.count == 7)
-        #expect(ids?.contains("claude-opus-5-5-low") == true)
+        #expect(ids == ["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2", "claude-haiku-5-5"])
 
         let (_, withoutPrefix) = try await server.json("/models")
-        #expect((withoutPrefix["data"] as? [JSONObject])?.count == 7)
+        #expect((withoutPrefix["data"] as? [JSONObject])?.count == 4)
         let (missing, _) = try await server.json("/v1/nothing")
         #expect(missing == 404)
         await server.stop()
@@ -151,10 +150,10 @@ private func deltas(_ events: [String]) -> [JSONObject] {
 
     @Test func completionPassesTheRightArgumentsToTheCLI() async throws {
         let server = try await TestGateway()
-        let (status, reply) = try await server.json("/v1/chat/completions", body: chat("Hi there", ["model": "claude-opus-5-5"]))
+        let (status, reply) = try await server.json("/v1/chat/completions", body: chat("Hi there", ["model": "claude-opus-5-6"]))
         #expect(status == 200)
         #expect(message(reply)["content"] as? String == "Hello world")
-        #expect(reply["model"] as? String == "claude-opus-5-5")
+        #expect(reply["model"] as? String == "claude-opus-5-6")
         #expect((reply["choices"] as? [JSONObject])?.first?["finish_reason"] as? String == "stop")
         let usage = reply["usage"] as? JSONObject
         #expect(usage?["prompt_tokens"] as? Int == 10)
@@ -163,14 +162,14 @@ private func deltas(_ events: [String]) -> [JSONObject] {
 
         let dumped = server.dumped
         #expect(dumped.contains("input:Hi there"))
-        #expect(dumped.contains("arg:claude-opus-5-5"))
+        #expect(dumped.contains("arg:claude-opus-5-6"))
         #expect(dumped.contains("arg:--no-session-persistence"))
         #expect(!dumped.joined().contains("WebSearch"))  // none of Claude Code's tools
         let toolsFlag = try #require(dumped.firstIndex(of: "arg:--tools"))
         #expect(dumped[toolsFlag + 1] == "arg:")
         let systemFlag = try #require(dumped.firstIndex(of: "arg:--system-prompt"))
         #expect(dumped[systemFlag + 1] == "arg:")  // the client sent no system prompt, so there is none
-        #expect(dumped.contains("arg:medium"))  // the plain id means medium effort
+        #expect(dumped.contains("arg:medium"))  // the default level
         #expect(dumped.contains("apikey:unset"))  // the API key never reaches the CLI
         #expect(server.gateway.requestCount == 1)
         // The gateway answers when the reply ends and stops the CLI, without waiting for it to exit.
@@ -178,26 +177,41 @@ private func deltas(_ events: [String]) -> [JSONObject] {
         await server.stop()
     }
 
-    @Test func lowIDsAndReasoningEffort() async throws {
+    @Test func effortComesFromTheNameThenTheClientThenTheSetting() async throws {
         let server = try await TestGateway()
-        func effortSent() throws -> String {
+        server.gateway.catalog = ModelCatalog(defaults: .init(effort: "xhigh"))
+        func sent(_ options: JSONObject) async throws -> (model: String, effort: String) {
+            _ = try await server.json("/v1/chat/completions", body: chat("x", options))
             let dumped = server.dumped
-            let flag = try #require(dumped.firstIndex(of: "arg:--effort"))
-            return dumped[flag + 1]
+            let model = try #require(dumped.firstIndex(of: "arg:--model"))
+            let effort = dumped.firstIndex(of: "arg:--effort")
+            return (dumped[model + 1], effort.map { dumped[$0 + 1] } ?? "")
         }
-        _ = try await server.json("/v1/chat/completions", body: chat("x", ["model": "claude-opus-5-5-low", "reasoning_effort": "high"]))
-        #expect(try effortSent() == "arg:low")  // a -low id wins over reasoning_effort
-        #expect(server.dumped.contains("arg:claude-opus-5-5"))
+        #expect(try await sent(["model": "claude-opus-5-6"]) == ("arg:claude-opus-5-6", "arg:xhigh"))
+        #expect(try await sent(["model": "haiku", "reasoning_effort": "high"]) == ("arg:claude-haiku-5-5", "arg:high"))
+        #expect(try await sent(["model": "claude-opus-5-6-low", "reasoning_effort": "high"]) == ("arg:claude-opus-5-6", "arg:low"))
+        #expect(try await sent(["model": "claude-sonnet-5-6-nothink"]) == ("arg:claude-sonnet-5-6", "arg:low"))
+        #expect(try await sent(["model": "no-such-model"]) == ("arg:claude-sonnet-5-6", "arg:xhigh"))
 
-        _ = try await server.json("/v1/chat/completions", body: chat("x", ["model": "claude-haiku-5-5", "reasoning_effort": "high"]))
-        #expect(try effortSent() == "arg:high")  // Haiku honours reasoning_effort too
+        // Each model and effort is listed on its own, under the app that asked: this test runner.
+        let activity = server.gateway.activity
+        #expect(activity.count == 5)
+        let fallback = try #require(activity.first)  // the newest: the unknown name, which got both defaults
+        #expect(fallback.model == "Sonnet 5.6" && fallback.effort == "xhigh" && fallback.unknownModel == "no-such-model")
+        #expect(fallback.modelSource == .defaults && fallback.effortSource == .defaults)
+        #expect(activity.last?.modelSource == .client && activity.last?.effortSource == .defaults)
+        #expect(Set(activity.map(\.client.place)) == ["This Mac"])
+        let runner = LocalApp.name(forPath: try #require(Bundle.main.executablePath))
+        #expect(Set(activity.map(\.client.name)) == [runner])
+        try await waitUntil { server.gateway.activity.allSatisfy { $0.running == 0 && $0.outcome == .done } }
 
-        _ = try await server.json("/v1/chat/completions", body: chat("x", ["model": "claude-sonnet-5-5-nothink"]))
-        #expect(try effortSent() == "arg:low")  // the old -nothink ids still work, as -low
+        // Switching modes takes effect on the next request, without a restart.
+        server.gateway.catalog = ModelCatalog(forced: .init(alias: "opus", effort: "high"), overridesClients: true)
+        #expect(try await sent(["model": "haiku-low", "reasoning_effort": "max"]) == ("arg:claude-opus-5-6", "arg:high"))
 
-        _ = try await server.json("/v1/chat/completions", body: chat("x", ["model": "no-such-model"]))
-        #expect(server.dumped.contains("arg:claude-sonnet-5-5"))  // unknown ids fall back to the default
-        #expect(try effortSent() == "arg:medium")
+        // A model without effort levels gets no --effort at all.
+        server.gateway.catalog = ModelCatalog(models: [ClaudeModel(alias: "old", cliName: "claude-old", name: "Old", efforts: [])])
+        #expect(try await sent(["model": "old", "reasoning_effort": "high"]) == ("arg:claude-old", ""))
         await server.stop()
     }
 
@@ -294,8 +308,11 @@ private func deltas(_ events: [String]) -> [JSONObject] {
         let server = try await TestGateway()
         let task = Task { try await server.json("/v1/chat/completions", body: chat("MODE_SLOW")) }
         try await waitUntil { RunningProcesses.shared.count == 1 }
+        #expect(server.gateway.activity.map(\.running) == [1])
         task.cancel()
         try await waitUntil { RunningProcesses.shared.count == 0 }
+        try await waitUntil { server.gateway.activity.map(\.outcome) == [.disconnected] }
+        #expect(server.gateway.activity.map(\.running) == [0])
         await server.stop()
     }
 
@@ -335,19 +352,34 @@ private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) async
     }
 }
 
-/// Runs only with CLAUDE_GATEWAY_LIVE_TESTS=1: uses the real, signed-in `claude` command.
-@Suite(.enabled(if: ProcessInfo.processInfo.environment["CLAUDE_GATEWAY_LIVE_TESTS"] == "1"))
-struct LiveCLITests {
-    /// What Refresh Models does for each family: ask the CLI which model the family name points to.
-    @Test func everyFamilyResolvesToAModel() async throws {
-        unsetenv("CLAUDE_GATEWAY_CLI")
-        let cli = try #require(ClaudeCLI.locate())
-        for family in ModelCatalog.families {
-            let name = try await ClaudeCLI.resolveAlias(family, executable: cli)
-            print("live: \(family) -> \(name)")
-            #expect(name.hasPrefix("claude-\(family)-"))
+/// Asking Claude Code for its models. Part of GatewayTests because it shares the environment with the fake CLI.
+extension GatewayTests {
+    @Test func readsTheModelListFromTheCLI() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("gw-models-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func cli(_ script: String) throws -> URL {
+            let url = directory.appendingPathComponent(UUID().uuidString)
+            try ("#!/bin/sh\n" + script).write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            return url
         }
-        try await waitUntil { RunningProcesses.shared.count == 0 }  // each check stops its CLI
+        let answers = try cli("grep -q '\"subtype\":\"initialize\"' && cat <<'END'\n\(initializeResponse)\nEND\n")
+        #expect(try ClaudeCLI.models(executable: answers).map(\.alias) == ["opus", "sonnet", "claude-opus-4-6", "claude-haiku-4-5-20251001"])
+
+        let fails = try cli("echo 'no models today' >&2; exit 1\n")
+        #expect { try ClaudeCLI.models(executable: fails) } throws: { $0.localizedDescription == "no models today" }
+    }
+
+    /// Runs only with CLAUDE_GATEWAY_LIVE_TESTS=1: uses the real, signed-in `claude` command.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CLAUDE_GATEWAY_LIVE_TESTS"] == "1"))
+    func theRealCLIReportsItsModels() throws {
+        unsetenv("CLAUDE_GATEWAY_CLI")
+        let models = try ClaudeCLI.models(executable: #require(ClaudeCLI.locate()))
+        print("live: \(models.map { "\($0.name) [\($0.id)] \($0.efforts)" }.joined(separator: "\n"))")
+        let usage = try ClaudeCLI.usage(executable: #require(ClaudeCLI.locate()))
+        print("live: \(usage)")
+        #expect(Set(usage.limits.map(\.kind)).isSuperset(of: ["session", "weekly_all"]))
+        for alias in ["opus", "sonnet", "haiku"] { #expect(models.contains { $0.alias == alias && !$0.efforts.isEmpty }) }
     }
 }
-

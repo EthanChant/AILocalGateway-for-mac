@@ -38,13 +38,13 @@ final class AppModel {
     }
 
     enum Pane: String, CaseIterable, Identifiable {
-        case overview, models, keys, log, settings
+        case overview, serving, keys, log, settings
 
         var id: String { rawValue }
         var title: String {
             switch self {
             case .overview: return "Overview"
-            case .models: return "Models"
+            case .serving: return "Serving"
             case .keys: return "API Keys"
             case .log: return "Log"
             case .settings: return "Settings"
@@ -53,7 +53,7 @@ final class AppModel {
         var symbol: String {
             switch self {
             case .overview: return "gauge.with.dots.needle.50percent"
-            case .models: return "cpu"
+            case .serving: return "cpu"
             case .keys: return "key"
             case .log: return "text.alignleft"
             case .settings: return "gearshape"
@@ -78,6 +78,7 @@ final class AppModel {
     /// Called when the menu bar icon should change.
     @ObservationIgnored var onStatusChange: (() -> Void)?
     @ObservationIgnored private var lifecycle: Task<Void, Never>?
+    @ObservationIgnored private var servingLog: Task<Void, Never>?
     @ObservationIgnored private var accountWatch: Task<Void, Never>?
 
     var selection = Pane.overview
@@ -87,13 +88,29 @@ final class AppModel {
             updateSleepPrevention()
         }
     }
-    private(set) var claude = ClaudeInstallation() { didSet { onStatusChange?() } }
+    private(set) var claude = ClaudeInstallation() {
+        didSet {
+            onStatusChange?()
+            // At launch, after a Claude Code update and after signing in, its models may have changed.
+            if claude != oldValue && claude.isSignedIn {
+                syncModels()
+                refreshUsage()
+            }
+            if claude.account == .signedOut { usage = nil }
+        }
+    }
     /// Shown while waiting for something the user does in Terminal.
     private(set) var claudeActivity: String?
     private(set) var catalog: ModelCatalog
     private(set) var keys: [APIKey]
     private(set) var isRefreshingModels = false
     private(set) var modelReport: String?
+    private(set) var usage: ClaudeUsage?
+    private(set) var usageDate: Date?
+    private(set) var usageProblem: String?
+    private(set) var isRefreshingUsage = false
+    @ObservationIgnored private var usageAsked = Date.distantPast
+    @ObservationIgnored private var usageTimer: Task<Void, Never>?
     private(set) var launchAtLogin = SMAppService.mainApp.status == .enabled
     private(set) var networkAddresses = lanAddresses()
     /// Bumped by Clear in the Log pane.
@@ -110,6 +127,17 @@ final class AppModel {
             updateSleepPrevention()
         }
     }
+    /// Show a notification when the session's usage reaches certain levels.
+    var usageAlerts: Bool {
+        didSet {
+            defaults.set(usageAlerts, forKey: "usageAlerts")
+            if usageAlerts { prepareAlerts() }
+        }
+    }
+    /// macOS doesn't let the app show notifications.
+    private(set) var alertsBlocked = false
+    @ObservationIgnored let notifier = UsageNotifier()
+    @ObservationIgnored private var alertTracker: UsageAlertTracker
     @ObservationIgnored private var awakeActivity: NSObjectProtocol?
     var appearance: Appearance {
         didSet {
@@ -119,14 +147,24 @@ final class AppModel {
     }
 
     init() {
-        defaults.register(defaults: ["port": Self.defaultPort, "lanAccess": false, "startOnLaunch": true])
+        defaults.register(defaults: ["port": Self.defaultPort, "lanAccess": false, "startOnLaunch": true, "usageAlerts": true])
         let savedPort = defaults.integer(forKey: "port")
         port = Self.portRange.contains(savedPort) ? savedPort : Self.defaultPort
         lanAccess = defaults.bool(forKey: "lanAccess")
         startOnLaunch = defaults.bool(forKey: "startOnLaunch")
         keepAwake = defaults.bool(forKey: "keepAwake")
+        usageAlerts = defaults.bool(forKey: "usageAlerts")
+        alertTracker = defaults.data(forKey: "alertTracker").flatMap { try? JSONDecoder().decode(UsageAlertTracker.self, from: $0) } ?? UsageAlertTracker()
         appearance = Appearance(rawValue: defaults.string(forKey: "appearance") ?? "") ?? .system
-        let savedCatalog = ModelCatalog(cliNames: defaults.dictionary(forKey: "models") as? [String: String] ?? [:])
+        let savedModels = defaults.data(forKey: "modelList").flatMap { try? JSONDecoder().decode([ClaudeModel].self, from: $0) }
+        let whenUnasked = ModelCatalog.Selection(alias: defaults.string(forKey: "servingModel") ?? "sonnet",
+                                                 effort: defaults.string(forKey: "effort") ?? ModelCatalog.defaultEffort)
+        let savedCatalog = ModelCatalog(
+            models: savedModels ?? [], defaults: whenUnasked,
+            forced: ModelCatalog.Selection(alias: defaults.string(forKey: "forcedModel") ?? whenUnasked.alias,
+                                           effort: defaults.string(forKey: "forcedEffort") ?? whenUnasked.effort),
+            overridesClients: defaults.bool(forKey: "overridesClients"))
+        defaults.removeObject(forKey: "models")  // the list format of earlier versions
         catalog = savedCatalog
 
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -136,6 +174,9 @@ final class AppModel {
         gateway = Gateway(keys: keyStore, log: log, catalog: savedCatalog)
         gateway.onFailure = { [weak self] message in
             Task { @MainActor in self?.serverState = .failed(message) }
+        }
+        gateway.onRequestFinished = { [weak self] in
+            Task { @MainActor in self?.refreshUsageSoon() }
         }
     }
 
@@ -150,6 +191,15 @@ final class AppModel {
         applyAppearance()
         refreshClaude()
         if startOnLaunch { start() }
+        if usageAlerts { prepareAlerts() }
+        // The app can run for weeks while Claude Code updates itself, so look again now and then.
+        Task {
+            while true {
+                try? await Task.sleep(for: .seconds(6 * 3600))
+                refreshClaude()
+                if claude.isSignedIn { syncModels() }
+            }
+        }
     }
 
     // MARK: Gateway
@@ -279,51 +329,144 @@ final class AppModel {
 
     // MARK: Models
 
-    /// Ask the CLI what each family ("sonnet", "opus", ...) points to now, and serve those.
-    func refreshModels() {
+    /// Change the mode, or the model and effort that go with it. No restart is needed: the gateway reads them at
+    /// the start of each request, so the next one uses them and any running now finish as they began.
+    func changeServing(_ change: (inout ModelCatalog) -> Void) {
+        var updated = catalog
+        change(&updated)
+        guard updated != catalog else { return }
+        catalog = updated
+        gateway.catalog = updated
+        defaults.set(updated.defaults.alias, forKey: "servingModel")
+        defaults.set(updated.defaults.effort, forKey: "effort")
+        defaults.set(updated.forced.alias, forKey: "forcedModel")
+        defaults.set(updated.forced.effort, forKey: "forcedEffort")
+        defaults.set(updated.overridesClients, forKey: "overridesClients")
+        onStatusChange?()
+        // Log where the choice ends up, not every stop on the way.
+        servingLog?.cancel()
+        servingLog = Task {
+            try? await Task.sleep(for: .seconds(1))
+            if !Task.isCancelled { log.info(servingSummary) }
+        }
+    }
+
+    /// For example "Clients choose, default Sonnet 5.6, Low effort".
+    var servingSummary: String {
+        let model = catalog.servingModel
+        let choice = catalog.effort(for: model).map { "\(model.name), \(ModelCatalog.label(forEffort: $0)) effort" } ?? model.name
+        return catalog.overridesClients ? "All clients get \(choice)" : "Clients choose, default \(choice)"
+    }
+
+    /// Take over Claude Code's current models and effort levels. Keeps the present list if that fails.
+    func syncModels() {
         guard !isRefreshingModels else { return }
         guard let cli = claude.path else {
             modelReport = "Claude Code isn't installed."
             return
         }
         isRefreshingModels = true
-        let before = catalog
         Task {
-            var names: [String: String] = [:]
-            var failures: [String] = []
-            await withTaskGroup(of: (String, Result<String, Error>).self) { group in
-                for family in ModelCatalog.families {
-                    group.addTask {
-                        do {
-                            return (family, .success(try await ClaudeCLI.resolveAlias(family, executable: cli)))
-                        } catch {
-                            return (family, .failure(error))
-                        }
-                    }
-                }
-                for await (family, result) in group {
-                    switch result {
-                    case .success(let name): names[family] = name
-                    case .failure(let error): failures.append("\(family.capitalized): \(error.localizedDescription)")
-                    }
-                }
-            }
-            // Families that could not be checked keep what they had.
-            let updated = ModelCatalog(cliNames: before.cliNames.merging(names) { _, new in new })
-            catalog = updated
-            gateway.catalog = updated
-            defaults.set(updated.cliNames, forKey: "models")
+            defer { isRefreshingModels = false }
+            let result = await Task.detached { Result { try ClaudeCLI.models(executable: cli) } }.value
+            switch result {
+            case .failure(let error):
+                modelReport = "Could not get the models from Claude Code: \(error.localizedDescription)"
+                log.warning(modelReport ?? "")
+            case .success(let models):
+                let before = catalog
+                let updated = ModelCatalog(models: models, defaults: before.defaults, forced: before.forced, overridesClients: before.overridesClients)
+                catalog = updated
+                gateway.catalog = updated
+                if let data = try? JSONEncoder().encode(models) { defaults.set(data, forKey: "modelList") }
 
-            let changed = ModelCatalog.families.filter { before.cliNames[$0] != updated.cliNames[$0] }
-            var report = changed.isEmpty
-                ? "Up to date."
-                : "Updated: " + changed.map { "\($0.capitalized) is now \(updated.cliNames[$0] ?? "")" }.joined(separator: ", ")
-                    + ". Clients using an old model ID need the new one."
-            if !failures.isEmpty { report += "\nCould not check " + failures.sorted().joined(separator: "; ") }
-            modelReport = report
-            log.info("Models refreshed. \(report.replacingOccurrences(of: "\n", with: " "))")
-            isRefreshingModels = false
+                let added = updated.models.filter { model in !before.models.contains { $0.id == model.id } }.map(\.name)
+                let removed = before.models.filter { model in !updated.models.contains { $0.id == model.id } }.map(\.name)
+                var changes: [String] = []
+                if !added.isEmpty { changes.append("Added \(added.joined(separator: ", ")).") }
+                if !removed.isEmpty { changes.append("Removed \(removed.joined(separator: ", ")).") }
+                let version = claude.version?.split(separator: " ").first.map { " \($0)" } ?? ""  // "2.1.357 (Claude Code)"
+                let time = Date().formatted(date: .omitted, time: .shortened)
+                modelReport = (["In sync with Claude Code\(version) at \(time)."] + changes).joined(separator: " ")
+                if updated != before { log.info("Models synced with Claude Code. \(changes.joined(separator: " "))") }
+            }
         }
+    }
+
+    // MARK: Usage
+
+    /// Asking takes Claude Code about a second and no tokens. Still, a busy gateway needn't ask more often than this.
+    static let usageInterval: TimeInterval = 60
+
+    /// Ask Claude Code how much of the limits is used, unless that was done less than `age` seconds ago.
+    func refreshUsage(ifOlderThan age: TimeInterval = 0) {
+        guard let cli = claude.path, claude.isSignedIn, !isRefreshingUsage, Date().timeIntervalSince(usageAsked) >= age else { return }
+        isRefreshingUsage = true
+        usageAsked = Date()
+        Task {
+            defer { isRefreshingUsage = false }
+            switch await Task.detached(operation: { Result { try ClaudeCLI.usage(executable: cli) } }).value {
+            case .success(let latest):
+                usage = latest
+                usageDate = Date()
+                usageProblem = nil
+                alertIfDue()
+            case .failure(let error):
+                if usageProblem == nil { log.warning("Could not get the usage from Claude Code: \(error.localizedDescription)") }
+                usageProblem = error.localizedDescription
+            }
+        }
+    }
+
+    /// Get permission for notifications, so that macOS asks now and not when the first alert is due.
+    private func prepareAlerts() {
+        Task {
+            alertsBlocked = await !notifier.requestPermission()
+            alertIfDue()
+        }
+    }
+
+    /// Notify if the usage has reached a new level.
+    private func alertIfDue() {
+        guard usageAlerts, !alertsBlocked, let usage, let alert = alertTracker.alert(for: usage) else { return }
+        if let data = try? JSONEncoder().encode(alertTracker) { defaults.set(data, forKey: "alertTracker") }
+        show(alert)
+    }
+
+    /// Show what the alert for a level looks like, with the week's real usage.
+    func showSampleAlert(level: Int) {
+        let session = usage?.limits.first { $0.kind == "session" }
+        show(UsageAlert(level: level, session: .init(kind: "session", percent: Double(level), resetsAt: session?.resetsAt),
+                        week: usage?.limits.first { $0.kind == "weekly_all" }))
+    }
+
+    private func show(_ alert: UsageAlert) {
+        Task {
+            alertsBlocked = await !notifier.requestPermission()
+            guard !alertsBlocked else { return }
+            do {
+                try await notifier.show(alert)
+            } catch {
+                log.warning("Could not show a notification: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// After a request: at once, or as soon as the last time is a minute ago. Requests in between share that one.
+    private func refreshUsageSoon() {
+        guard usageTimer == nil else { return }
+        let wait = max(0, Self.usageInterval - Date().timeIntervalSince(usageAsked))
+        usageTimer = Task {
+            try? await Task.sleep(for: .seconds(wait))
+            usageTimer = nil
+            refreshUsage()
+        }
+    }
+
+    /// For example "Current session 7%, This week 4%". Leaves out limits that have been reset since.
+    var usageSummary: String? {
+        let parts = (usage?.limits ?? []).filter { ($0.resetsAt ?? .distantFuture) > Date() }.map { "\($0.name) \(Int($0.percent.rounded()))%" }
+        return parts.isEmpty ? nil : "Used: " + parts.joined(separator: ", ")
     }
 
     // MARK: API keys

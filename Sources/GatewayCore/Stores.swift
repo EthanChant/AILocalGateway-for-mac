@@ -95,16 +95,18 @@ public final class KeyStore: @unchecked Sendable {
         }
     }
 
-    /// True if `candidate` is one of the keys. Compares in constant time.
-    public func isValid(_ candidate: String) -> Bool {
+    public func isValid(_ candidate: String) -> Bool { key(matching: candidate) != nil }
+
+    /// The key with this value, if there is one. Compares in constant time.
+    public func key(matching candidate: String) -> APIKey? {
         let sent = Array(candidate.utf8)
         return lock.withLock {
-            var match = false
+            var match: APIKey?
             for key in stored {
                 let expected = Array(key.key.utf8)
                 var difference = UInt8(sent.count == expected.count ? 0 : 1)
                 for index in 0..<min(sent.count, expected.count) { difference |= sent[index] ^ expected[index] }
-                if difference == 0 { match = true }
+                if difference == 0 { match = key }
             }
             return match
         }

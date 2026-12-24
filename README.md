@@ -14,7 +14,8 @@ It is a native Swift app with no third-party dependencies: about 2 MB, one proce
 - **Your subscription, not an API key:** `ANTHROPIC_API_KEY` is never passed to the CLI.
 - **Multi-turn chat, streaming (SSE), JSON mode, tool calling and image input.**
 - **Real token counts** in `usage`, as reported by the CLI.
-- **Model ids with the effort level baked in**, for clients that can't send extra fields (see [Models](#models)).
+- **Usage meters** for your subscription's limits, and notifications as they fill up (see [Claude usage](#claude-usage)).
+- **Claude Code's own model list and effort levels**, kept in sync as Claude Code updates, with a setting for the reasoning effort (see [Models](#models)).
 - **The model, not Claude Code:** Claude Code's own system prompt, tools, skills and MCP servers are all left out. The system prompt and tools come from the client alone.
 - **Stops wasted work:** if a client disconnects, the CLI call for it is stopped at once.
 - **Network access with API keys (off by default):** apps on this Mac need no key; other devices need one of your keys.
@@ -68,8 +69,8 @@ Example for Zed (`settings.json`):
     "Claude Gateway": {
       "api_url": "http://127.0.0.1:8086/v1",
       "available_models": [
-        { "name": "claude-sonnet-5-5", "max_tokens": 200000 },
-        { "name": "claude-sonnet-5-5-low", "max_tokens": 200000 }
+        { "name": "claude-sonnet-5-6", "max_tokens": 200000 },
+        { "name": "claude-opus-5-6", "max_tokens": 200000 }
       ]
     }
   }
@@ -78,23 +79,55 @@ Example for Zed (`settings.json`):
 
 ## Models
 
-| Model id | Runs | Effort |
+The gateway has no model list of its own: it takes the one Claude Code shows in its model picker, with the same names, order and effort levels. With Claude Code 2.1.357 that is:
+
+| Model | Model id | Short name |
 |---|---|---|
-| `claude-sonnet-5-5` | Sonnet | medium |
-| `claude-sonnet-5-5-low` | Sonnet | low |
-| `claude-opus-5-5` | Opus | medium |
-| `claude-opus-5-5-low` | Opus | low |
-| `claude-fable-5-2` | Fable | medium |
-| `claude-fable-5-2-low` | Fable | low |
-| `claude-haiku-5-5` | Haiku | medium |
+| Opus 5.6 | `claude-opus-5-6` | `opus` |
+| Sonnet 5.6 | `claude-sonnet-5-6` | `sonnet` |
+| Fable 5.2 | `claude-fable-5-2` | `fable` |
+| Haiku 5.5 | `claude-haiku-5-5` | `haiku` |
 
-Effort sets how much the model thinks and how thorough it is. The `-low` ids are for short, simple work such as translating a line or tidying dictated text: replies are quicker and use fewer output tokens, because the model thinks little or not at all.
+followed by Claude Code's older models, such as `claude-opus-5-5` and `claude-sonnet-5-5`. A short name always means the newest model of its family, so clients that use one need no change when a new model comes out.
 
-There are no "thinking off" ids. The Claude Code CLI offers no way to request that, and Opus and Fable don't allow it at all. The `-nothink` ids of earlier versions still work and now mean `-low`. Haiku has no `-low` id, because low effort made it neither faster nor cheaper in testing; a `-low` or `-nothink` Haiku name gives plain Haiku.
+### Two modes
 
-Unknown ids use `claude-sonnet-5-5`. A family name (`sonnet`, `opus`, `fable`, `haiku`, or `sonnet-low` and so on) also works as a model id. Clients may send `reasoning_effort` (`low`, `medium`, `high`, `xhigh` or `max`; `none` and `minimal` are treated as `low`). A `-low` id always wins over it.
+The Serving pane has one switch with two settings:
 
-**Refresh Models** (Models pane) asks the CLI what each family points to now and updates the list. When a model changes, its id changes too, so update your clients.
+- **Clients choose their own model and effort** (the initial setting). Each request runs on what it asks for. The **default model** and **default effort** fill in what a request leaves out: the model if it names none or an unknown one, the effort if it asks for none. They start as Sonnet and Medium.
+- **Same model and effort for all clients.** Every request runs on the model and effort you pick, whatever the client asks for. The reply still carries the model name the client sent.
+
+Each mode remembers its own model and effort. Changes apply from the next request; nothing restarts, and requests already running finish as they began. Requests run side by side, on different models if need be.
+
+A current model is remembered by its short name, so if you pick Opus, a newer Opus takes over when Claude Code moves to it.
+
+### Who is being served
+
+Below that, the pane lists the clients of the last hour and what they are running. While clients choose, there is a row for each model and effort a client uses, and **(default)** marks a model or effort the client didn't ask for. **Started** is when the newest request started; the newest is on top, and clicking a column heading sorts by it.
+
+- **Apps on this Mac** appear by name. The gateway asks macOS which program is at the other end of the connection. Safari and apps with web views share one system process, so they can't be told apart, and apps of other users of the Mac can't be seen; those show the name they send, if any.
+- **Network devices** appear by the name of their API key, with their IP address. Give each device its own key, with a name, to tell them apart (a key added without a name is called "Key").
+
+The list is kept in memory only.
+
+### Staying in sync
+
+The app asks Claude Code for its list when it starts, when Claude Code's version or sign-in changes, and every six hours. **Available Models…** in the Serving pane shows the list with its ids, and **Sync with Claude Code** there does it at once. This calls no model and uses no tokens.
+
+### Fable and usage credits
+
+The subscription doesn't cover the Fable models; they are paid for with usage credits. The app lists them apart from the others. If you pick one in the Serving pane, it asks Claude Code whether your account has credits it can use, and warns you if not. Clients can still ask for Fable by name; without credits they get Claude's error message.
+
+### Reasoning effort
+
+Effort sets how much the model thinks and how thorough it is. The effort menu in the Serving pane has the levels Claude Code offers: **Low**, **Medium** (the initial setting), **High**, **Extra high** or **Max**. If a model lacks the chosen level, the next lower one it has is used; Haiku 4.5 has no effort setting at all.
+
+A client can choose for itself, in one of two ways:
+
+- `reasoning_effort` in the request: `low`, `medium`, `high`, `xhigh` or `max`. `none` and `minimal` mean the lowest level.
+- A level at the end of the model id, such as `claude-sonnet-5-6-low` or `haiku-max`, for clients that can't send extra fields. These ids aren't listed, but they work for every model and win over `reasoning_effort`. The `-nothink` ids of earlier versions mean the lowest level.
+
+There is no "thinking off": the newest models don't allow it.
 
 ## Request options
 
@@ -118,15 +151,33 @@ Traffic is plain HTTP, so use this only on networks you trust.
 
 Web pages are treated like network devices: a request with a website's `Origin` header needs an API key, so a site open in your browser can't use the gateway behind your back. Browser extensions and pages served from `localhost` are not affected.
 
+## Claude usage
+
+The Overview pane has a meter for each limit of your subscription (the current session and the week), with the time it resets, and says whether you have usage credits. The menu bar menu shows the percentages too. They cover your whole Claude account, not just the gateway.
+
+The numbers come from Claude Code, in a separate short call that uses no tokens and never holds up a reply. The app asks when it starts, after requests (at most once a minute, however many there are), and every five minutes while the Overview pane is visible. An idle gateway with its window closed asks nothing.
+
+**Notifications.** As the current session fills up, a system notification tells you, once per level and session:
+
+| Session usage | Notification |
+|---|---|
+| 25% | Green |
+| 50% | Brown |
+| 75%, 80% | Orange |
+| 90% | Dark red, with a warning sign and sound |
+| 95% | Bright red, with a warning sign, sound and the time the session resets |
+
+From 50% of the weekly limit on, they give the week's usage too, worded more strongly at 75, 90 and 95%. The week alone sends none. macOS draws all banners alike, so the colour is that of the picture in the notification. They depend on the checks described above, so usage outside the gateway shows up with the next check. Settings has a switch and samples of each.
+
 ## The app
 
 | Pane | What it does |
 |---|---|
-| Overview | Start, stop and restart; uptime and request count; base URLs to copy; Claude Code version and sign-in |
-| Models | The served model ids, and Refresh Models |
+| Overview | Start, stop and restart; what is served, uptime, request and client counts; Claude usage; base URLs to copy; Claude Code version and sign-in |
+| Serving | The mode, model and effort; live list of clients; the available models |
 | API Keys | Named keys for network devices: add, copy, edit (name and value), revoke |
 | Log | Live log with coloured levels; copy, save, clear |
-| Settings | Port, network access, keep the Mac awake, start the gateway with the app, open at login, appearance |
+| Settings | Port, network access, usage notifications, keep the Mac awake, start the gateway with the app, open at login, appearance |
 
 The menu bar icon is filled while the gateway runs and shows an exclamation mark when something needs attention (it couldn't start, or Claude isn't signed in).
 
@@ -160,7 +211,7 @@ Two effects to know about. Asked who it is or what it can do, Claude may describ
 - **Every account on the Mac can use it.** `127.0.0.1` is shared by all users logged in to the Mac, and local requests need no key.
 - **Usage counts against your subscription.** Each request also carries the roughly 560 tokens described above.
 - **Built for the Mac it runs on.** The app is signed ad hoc, not notarized, so it is meant to be built locally.
-- **Tested with Claude Code 2.1.322.** The gateway reads the CLI's `stream-json` output and relies on several of its flags, so a future CLI release could break it.
+- **Tested with Claude Code 2.1.357.** The gateway reads the CLI's `stream-json` output and relies on several of its flags, so a future CLI release could break it.
 
 ## Troubleshooting
 
@@ -170,7 +221,7 @@ Two effects to know about. Asked who it is or what it can do, Claude may describ
 | Requests fail with "Claude Code is not signed in" | Sign in on the Overview pane (needs a Claude subscription) |
 | Network device can't connect | Turn network access on in Settings, allow the app in the macOS firewall, and send an API key |
 | Clients time out after the Mac has been idle | The Mac went to sleep. Turn on **Keep the Mac awake** in Settings |
-| A model id stopped working after a refresh | Update the id in your client; unknown ids use Sonnet |
+| A request runs on another model than the one the client names | Either **Same model and effort for all clients** is on, or the id isn't in **Available Models…**; the log says so. Copy the id from there, or use a short name such as `opus` |
 
 ## Development
 
@@ -178,7 +229,7 @@ Two effects to know about. Asked who it is or what it can do, Claude may describ
 Scripts/swiftpm.sh test
 ```
 
-`Scripts/swiftpm.sh` runs `swift` with two workarounds for building with the Command Line Tools alone (both are explained in the script). The tests run the gateway against a stand-in for the `claude` command, so they need no sign-in. `CLAUDE_GATEWAY_LIVE_TESTS=1 Scripts/swiftpm.sh test` also runs a check of model refresh against your real, signed-in `claude` command.
+`Scripts/swiftpm.sh` runs `swift` with two workarounds for building with the Command Line Tools alone (both are explained in the script). The tests run the gateway against a stand-in for the `claude` command, so they need no sign-in. The app ships as an optimized build, so test that way too: `Scripts/swiftpm.sh test -c release -Xswiftc -enable-testing --scratch-path .build/release-tests`. `CLAUDE_GATEWAY_LIVE_TESTS=1 Scripts/swiftpm.sh test` also reads the model list from your real `claude` command.
 
 ```
 Package.swift
@@ -187,6 +238,7 @@ Sources/GatewayCore/      the gateway, no UI
   OpenAI.swift                   OpenAI JSON <-> prompt, tool-call parsing
   ClaudeCLI.swift                finds and runs the claude CLI
   Gateway.swift                  routing, access rules, chat completions
+  Clients.swift                  who sent a request, and what each client runs
   Models.swift, Stores.swift     model catalog, API keys, log, sessions
 Sources/ClaudeGateway/    the menu bar app (AppKit + SwiftUI)
 Tests/GatewayCoreTests/

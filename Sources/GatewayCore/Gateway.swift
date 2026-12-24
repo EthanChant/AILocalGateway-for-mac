@@ -20,9 +20,14 @@ public final class Gateway: @unchecked Sendable {
     private var cliValue: URL?
     private var server: HTTPServer?
     private var requests = 0
+    private var port: UInt16 = 0
+    private let activityStore = ActivityStore()
     private let sessions = SessionStore()
     /// Called if the server stops by itself after starting (for example, the network stack fails).
     public var onFailure: (@Sendable (String) -> Void)?
+
+    /// Called after each chat request that Claude answered or refused.
+    public var onRequestFinished: (@Sendable () -> Void)?
 
     public init(keys: KeyStore, log: LogStore, catalog: ModelCatalog = ModelCatalog()) {
         self.keys = keys
@@ -44,6 +49,9 @@ public final class Gateway: @unchecked Sendable {
     /// Chat requests handled since launch.
     public var requestCount: Int { lock.withLock { requests } }
 
+    /// What each client has been running in the last hour.
+    public var activity: [ClientActivity] { activityStore.recent() }
+
     // MARK: Lifecycle
 
     public func start(port: UInt16, lanAccess: Bool) async throws {
@@ -58,7 +66,10 @@ public final class Gateway: @unchecked Sendable {
             self?.onFailure?(error.localizedDescription)
         }
         try await server.start(port: port, loopbackOnly: !lanAccess)
-        lock.withLock { self.server = server }
+        lock.withLock {
+            self.server = server
+            self.port = port
+        }
         if lanAccess {
             log.info("Listening on port \(port): this Mac needs no key, devices on the network need an API key")
         } else {
@@ -109,10 +120,10 @@ public final class Gateway: @unchecked Sendable {
 
         switch (request.method, path) {
         case ("GET", "/health"), ("GET", "/"):
-            await writer.respond(status: 200, body: jsonData(["status": "ok", "model": catalog.defaultVariant.id]))
+            await writer.respond(status: 200, body: jsonData(["status": "ok", "model": catalog.servingModel.id]))
         case ("GET", "/v1/models"):
             let created = Int(Date().timeIntervalSince1970)
-            let models = catalog.variants.map { ["id": $0.id, "object": "model", "created": created, "owned_by": "anthropic"] as JSONObject }
+            let models = catalog.models.map { ["id": $0.id, "object": "model", "created": created, "owned_by": "anthropic"] as JSONObject }
             await writer.respond(status: 200, body: jsonData(["object": "list", "data": models]))
         case ("POST", "/v1/chat/completions"):
             await chat(request, writer)
@@ -136,14 +147,17 @@ public final class Gateway: @unchecked Sendable {
         let fromNetwork = !request.remote.isLoopback
         let fromWebPage = request.header("origin").map(Self.isWebPageOrigin) ?? false
         guard fromNetwork || fromWebPage else { return nil }
-        var sent = request.header("authorization") ?? ""
-        if sent.lowercased().hasPrefix("bearer ") { sent = String(sent.dropFirst(7)) }
-        sent = sent.trimmingCharacters(in: .whitespaces)
-        if keys.isValid(sent) { return nil }
+        if keys.isValid(Self.keySent(with: request)) { return nil }
         return fromNetwork
             ? Refusal(status: 401, message: "Invalid API key", code: "invalid_api_key", reason: "missing or wrong API key")
             : Refusal(status: 403, message: "Requests from web pages need an API key", code: "origin_not_allowed",
                       reason: "web page origin \(request.header("origin") ?? "") without an API key")
+    }
+
+    private static func keySent(with request: HTTPRequest) -> String {
+        var sent = request.header("authorization") ?? ""
+        if sent.lowercased().hasPrefix("bearer ") { sent = String(sent.dropFirst(7)) }
+        return sent.trimmingCharacters(in: .whitespaces)
     }
 
     /// True for a browser page on some website. Local pages and browser extensions don't count.
@@ -184,9 +198,9 @@ public final class Gateway: @unchecked Sendable {
 
         let catalog = self.catalog
         let requested = body["model"] as? String
-        let variant = catalog.variant(named: requested) ?? catalog.defaultVariant
-        let effort = catalog.effort(for: variant, reasoningEffort: body["reasoning_effort"] as? String)
-        let model = requested ?? variant.id  // echo the client's own name back
+        let choice = catalog.choose(requested: requested, reasoningEffort: body["reasoning_effort"] as? String)
+        let claude = choice.model, effort = choice.effort
+        let model = requested ?? claude.id  // echo the client's own name back
         let streaming = body["stream"] as? Bool ?? false
         let includeUsage = (body["stream_options"] as? JSONObject)?["include_usage"] as? Bool ?? false
 
@@ -202,23 +216,27 @@ public final class Gateway: @unchecked Sendable {
         // with the client's (empty if it sent none), --tools "" removes every Claude Code tool, and the other
         // flags keep this Mac's settings, CLAUDE.md files, skills, MCP servers and saved sessions out.
         var arguments = [
-            "--print", "--model", variant.cliName, "--system-prompt", built.system,
+            "--print", "--model", claude.cliName, "--system-prompt", built.system,
             "--setting-sources", "", "--disable-slash-commands", "--strict-mcp-config", "--no-session-persistence",
-            "--tools", "", "--effort", effort, "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+            "--tools", "", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         ]
+        if let effort { arguments += ["--effort", effort] }
         if !built.images.isEmpty { arguments += ["--input-format", "stream-json"] }
         let invocation = CLIInvocation(
             executable: executable, arguments: arguments,
             input: PromptBuilder.cliInput(for: built)
         )
 
-        var details = [variant.cliName, "\(effort) effort"]
-        if requested != nil && catalog.variant(named: requested) == nil { details.append("unknown model \"\(model)\", using the default") }
+        var details = [claude.cliName]
+        if let effort { details.append("\(effort) effort") }
+        if choice.isUnknownName { details.append("unknown model \"\(model)\", using the default") }
+        if catalog.overridesClients, let requested, catalog.find(requested)?.model != claude { details.append("instead of \"\(requested)\"") }
         if streaming { details.append("streaming") }
         if let tools { details.append("\(tools.count) tools") }
         if jsonMode { details.append("JSON mode") }
         if !built.images.isEmpty { details.append("\(built.images.count) image(s)") }
-        log.info("POST \(request.path) from \(request.remote): \(details.joined(separator: ", "))")
+        let client = Client.identify(request, serverPort: lock.withLock { port }, keyName: keys.key(matching: Self.keySent(with: request))?.name)
+        log.info("POST \(request.path) from \(client.name) (\(client.place)): \(details.joined(separator: ", "))")
 
         let context = ChatContext(
             id: "chatcmpl-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
@@ -229,11 +247,12 @@ public final class Gateway: @unchecked Sendable {
                 sessions.store(history + [["role": "assistant", "content": reply]], for: sessionID)
             }
         )
-        if streaming {
-            await streamReply(invocation, context, writer)
-        } else {
-            await completeReply(invocation, context, writer)
-        }
+        let activity = activityStore.begin(client: client, choice: choice, unknownModel: choice.isUnknownName ? requested : nil)
+        let outcome = streaming
+            ? await streamReply(invocation, context, writer)
+            : await completeReply(invocation, context, writer)
+        activityStore.end(activity, outcome, duration: Date().timeIntervalSince(context.started))
+        onRequestFinished?()
     }
 
     private struct ChatContext {
@@ -283,7 +302,7 @@ public final class Gateway: @unchecked Sendable {
     }
 
     /// Non-streaming: wait for the whole reply, then answer once.
-    private func completeReply(_ invocation: CLIInvocation, _ context: ChatContext, _ writer: ResponseWriter) async {
+    private func completeReply(_ invocation: CLIInvocation, _ context: ChatContext, _ writer: ResponseWriter) async -> ClientActivity.Outcome {
         var result: CLIResult?
         var failure: Error?
         do {
@@ -295,13 +314,13 @@ public final class Gateway: @unchecked Sendable {
         }
         if Task.isCancelled {
             log.info("Client disconnected after \(context.elapsed); stopped the request")
-            return
+            return .disconnected
         }
         guard let result, !result.isError else {
             let failure = result.map(Failure.init(result:)) ?? Failure(error: failure)
             log.error("\(failure.status) after \(context.elapsed): \(failure.message)")
             await writer.respond(status: failure.status, body: failure.body)
-            return
+            return .failed
         }
         let text = context.jsonMode ? ReplyParser.stripFences(result.text) : result.text
         let toolCalls = context.hasTools ? ReplyParser.toolCalls(in: text) : nil
@@ -309,10 +328,11 @@ public final class Gateway: @unchecked Sendable {
         logDone(context, result.usage, toolCalls)
         await writer.respond(status: 200, body: OpenAIResponse.completion(
             id: context.id, model: context.model, text: text, toolCalls: toolCalls, usage: result.usage))
+        return .done
     }
 
     /// Streaming: forward text as server-sent events while Claude writes.
-    private func streamReply(_ invocation: CLIInvocation, _ context: ChatContext, _ writer: ResponseWriter) async {
+    private func streamReply(_ invocation: CLIInvocation, _ context: ChatContext, _ writer: ResponseWriter) async -> ClientActivity.Outcome {
         /// With tools or JSON mode the reply may have to be read whole before any of it can be sent.
         enum Mode { case forward, undecided, hold }
         var mode: Mode = context.jsonMode ? .hold : context.hasTools ? .undecided : .forward
@@ -374,7 +394,7 @@ public final class Gateway: @unchecked Sendable {
             }
             if Task.isCancelled {
                 log.info("Client disconnected after \(context.elapsed); stopped the request")
-                return
+                return .disconnected
             }
             guard let result, !result.isError else {
                 let failure = result.map(Failure.init(result:)) ?? Failure(error: failure)
@@ -386,7 +406,7 @@ public final class Gateway: @unchecked Sendable {
                 } else {
                     await writer.respond(status: failure.status, body: failure.body)
                 }
-                return
+                return .failed
             }
 
             try await begin()
@@ -408,9 +428,11 @@ public final class Gateway: @unchecked Sendable {
             await writer.end()
             context.remember(fullText.isEmpty ? result.text : fullText)
             logDone(context, result.usage, toolCalls)
+            return .done
         } catch {
             // Writing failed: the client went away.
             log.info("Client disconnected after \(context.elapsed); stopped the request")
+            return .disconnected
         }
     }
 

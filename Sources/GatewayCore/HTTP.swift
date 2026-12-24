@@ -5,25 +5,27 @@ import Network
 public struct RemoteAddress: Sendable, CustomStringConvertible {
     public let host: String
     public let isLoopback: Bool
+    public let port: UInt16?
 
-    public init(host: String, isLoopback: Bool) {
+    public init(host: String, isLoopback: Bool, port: UInt16? = nil) {
         self.host = host
+        self.port = port
         self.isLoopback = isLoopback
     }
 
     init(endpoint: NWEndpoint?) {
-        guard case let .hostPort(host, _)? = endpoint else {
+        guard case let .hostPort(host, port)? = endpoint else {
             self.init(host: "unknown", isLoopback: false)
             return
         }
         switch host {
         case .ipv4(let address):
-            self.init(host: "\(address)", isLoopback: address.isLoopback)
+            self.init(host: "\(address)", isLoopback: address.isLoopback, port: port.rawValue)
         case .ipv6(let address):
             let mapped = address.asIPv4
-            self.init(host: "\(address)", isLoopback: address.isLoopback || (mapped?.isLoopback ?? false))
+            self.init(host: "\(address)", isLoopback: address.isLoopback || (mapped?.isLoopback ?? false), port: port.rawValue)
         default:
-            self.init(host: "\(host)", isLoopback: false)
+            self.init(host: "\(host)", isLoopback: false, port: port.rawValue)
         }
     }
 

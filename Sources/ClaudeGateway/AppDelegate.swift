@@ -26,6 +26,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         statusItem.menu = menu
         model.onStatusChange = { [weak self] in self?.updateStatusItem() }
         updateStatusItem()
+        model.notifier.onOpen = { [weak self] in
+            self?.model.selection = .overview
+            self?.showWindow()
+        }
         model.launch()
 
         let firstLaunch = model.isFirstLaunch
@@ -95,6 +99,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         status.image = dotImage(model.serverState.color)
         status.isEnabled = false
         menu.addItem(status)
+        let serving = NSMenuItem(title: model.servingSummary, action: nil, keyEquivalent: "")
+        serving.isEnabled = false
+        menu.addItem(serving)
+        if let summary = model.usageSummary {
+            let usage = NSMenuItem(title: summary, action: nil, keyEquivalent: "")
+            usage.isEnabled = false
+            menu.addItem(usage)
+        }
         menu.addItem(.separator())
         if model.serverState.isRunning || model.serverState == .starting {
             menu.addItem(item("Stop Gateway", #selector(stopGateway)))
@@ -128,7 +140,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc private func stopGateway() { model.stop() }
     @objc private func copyBaseURL() { model.copy(model.baseURL) }
     @objc private func openWindow() { showWindow() }
-    @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func quit() {
+        // macOS refuses to quit an app that has a sheet open.
+        if let window, let sheet = window.attachedSheet { window.endSheet(sheet) }
+        NSApp.terminate(nil)
+    }
 
     // MARK: Window
 
@@ -138,11 +154,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             let window = NSWindow(contentViewController: hosting)
             window.title = "Claude Gateway"
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            window.setContentSize(NSSize(width: 800, height: 540))
+            window.setContentSize(NSSize(width: 1020, height: 560))
             window.isReleasedWhenClosed = false
             window.delegate = self
             window.center()
-            window.setFrameAutosaveName("MainWindow")
+            window.setFrameAutosaveName("Main")  // a new name when the default size grows
             self.window = window
         }
         model.refreshClaude()
@@ -164,7 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         app.addItem(.separator())
         app.addItem(withTitle: "Hide Claude Gateway", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(.separator())
-        app.addItem(withTitle: "Quit Claude Gateway", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        app.addItem(item("Quit Claude Gateway", #selector(quit), key: "q"))
         main.addItem(submenu: app)
 
         let edit = NSMenu(title: "Edit")
