@@ -170,14 +170,22 @@ public enum PromptBuilder {
         return BuiltPrompt(system: systemText, prompt: prompt, images: images)
     }
 
-    /// The bytes written to the CLI: plain text, or one stream-json user message when there are images.
+    /// The line written to the CLI: one stream-json user message.
     static func cliInput(for built: BuiltPrompt) -> Data {
-        guard !built.images.isEmpty else { return Data(built.prompt.utf8) }
+        guard !built.images.isEmpty else {
+            // The CLI would run a text like "/cost" as one of its own commands. Pass it on as a transcript entry.
+            let isCommand = built.prompt.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+            return userMessage(isCommand ? "User: \(built.prompt)" : built.prompt)
+        }
         var content: [JSONObject] = [["type": "text", "text": built.prompt.isEmpty ? "See the attached image." : built.prompt]]
         for image in built.images {
             content.append(["type": "image", "source": ["type": "base64", "media_type": image.mediaType, "data": image.base64]])
         }
-        return jsonData(["type": "user", "message": ["role": "user", "content": content]]) + Data("\n".utf8)
+        return userMessage(content)
+    }
+
+    static func userMessage(_ content: Any) -> Data {
+        jsonData(["type": "user", "message": ["role": "user", "content": content]]) + Data("\n".utf8)
     }
 }
 

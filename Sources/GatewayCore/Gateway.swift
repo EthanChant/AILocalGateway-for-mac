@@ -10,7 +10,7 @@ public enum GatewayError: LocalizedError {
     }
 }
 
-/// The gateway: an OpenAI-compatible HTTP API that answers each request with one `claude --print` call.
+/// The gateway: an OpenAI-compatible HTTP API that answers requests with `claude --print` processes.
 public final class Gateway: @unchecked Sendable {
     public let keys: KeyStore
     public let log: LogStore
@@ -22,7 +22,9 @@ public final class Gateway: @unchecked Sendable {
     private var requests = 0
     private var port: UInt16 = 0
     private let activityStore = ActivityStore()
-    private let sessions = SessionStore()
+    /// Earlier turns, for clients that send a session id and only the newest turn.
+    private let conversations = SessionStore()
+    let cliSessions = CLISessionPool()
     /// Called if the server stops by itself after starting (for example, the network stack fails).
     public var onFailure: (@Sendable (String) -> Void)?
 
@@ -87,6 +89,9 @@ public final class Gateway: @unchecked Sendable {
         RunningProcesses.shared.terminateAll()
         log.info("Gateway stopped")
     }
+
+    /// Close the sessions kept open for a next request, for example because the account changed.
+    public func closeIdleSessions() { cliSessions.closeIdle() }
 
     /// True when something accepts TCP connections on the port on this Mac.
     public static func isServing(port: UInt16) -> Bool {
@@ -183,7 +188,7 @@ public final class Gateway: @unchecked Sendable {
 
         // Optional memory for clients that send only the newest turn.
         let sessionID = body["session_id"] as? String ?? request.header("x-session-id")
-        if let sessionID { messages = sessions.messages(for: sessionID) + messages }
+        if let sessionID { messages = conversations.messages(for: sessionID) + messages }
 
         let toolChoice = body["tool_choice"]
         var tools = body["tools"] as? [Any]
@@ -217,15 +222,10 @@ public final class Gateway: @unchecked Sendable {
         // flags keep this Mac's settings, CLAUDE.md files, skills, MCP servers and saved sessions out.
         var arguments = [
             "--print", "--model", claude.cliName, "--system-prompt", built.system,
-            "--setting-sources", "", "--disable-slash-commands", "--strict-mcp-config", "--no-session-persistence",
-            "--tools", "", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+            "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--tools", "",
+            "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         ]
         if let effort { arguments += ["--effort", effort] }
-        if !built.images.isEmpty { arguments += ["--input-format", "stream-json"] }
-        let invocation = CLIInvocation(
-            executable: executable, arguments: arguments,
-            input: PromptBuilder.cliInput(for: built)
-        )
 
         var details = [claude.cliName]
         if let effort { details.append("\(effort) effort") }
@@ -235,24 +235,39 @@ public final class Gateway: @unchecked Sendable {
         if let tools { details.append("\(tools.count) tools") }
         if jsonMode { details.append("JSON mode") }
         if !built.images.isEmpty { details.append("\(built.images.count) image(s)") }
-        let client = Client.identify(request, serverPort: lock.withLock { port }, keyName: keys.key(matching: Self.keySent(with: request))?.name)
+        let keySent = Self.keySent(with: request)
+        let client = Client.identify(request, serverPort: lock.withLock { port }, keyName: keys.key(matching: keySent)?.name)
         log.info("POST \(request.path) from \(client.name) (\(client.place)): \(details.joined(separator: ", "))")
 
         let context = ChatContext(
             id: "chatcmpl-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
             model: model, hasTools: tools != nil, jsonMode: jsonMode, includeUsage: includeUsage, started: Date(),
-            remember: { [sessions] reply in
+            remember: { [conversations] reply in
                 guard let sessionID else { return }
                 let history = messages.filter { !["system", "developer"].contains($0["role"] as? String ?? "") }
-                sessions.store(history + [["role": "assistant", "content": reply]], for: sessionID)
+                conversations.store(history + [["role": "assistant", "content": reply]], for: sessionID)
             }
         )
+        let call = CLICall(key: CLISession.Key(client: Self.sessionOwner(client, request.remote, keySent), executable: executable, arguments: arguments),
+                           message: PromptBuilder.cliInput(for: built))
         let activity = activityStore.begin(client: client, choice: choice, unknownModel: choice.isUnknownName ? requested : nil)
         let outcome = streaming
-            ? await streamReply(invocation, context, writer)
-            : await completeReply(invocation, context, writer)
+            ? await streamReply(call, context, writer)
+            : await completeReply(call, context, writer)
         activityStore.end(activity, outcome, duration: Date().timeIntervalSince(context.started))
         onRequestFinished?()
+    }
+
+    /// Clients never share a session. Another address or API key means another client; on this Mac, where no key
+    /// is needed, so does another app.
+    static func sessionOwner(_ client: Client, _ remote: RemoteAddress, _ keySent: String) -> String {
+        "\(remote.isLoopback ? client.id : remote.host)\n\(keySent)"
+    }
+
+    /// What to ask, and which sessions may answer it.
+    private struct CLICall {
+        var key: CLISession.Key
+        var message: Data
     }
 
     private struct ChatContext {
@@ -302,37 +317,40 @@ public final class Gateway: @unchecked Sendable {
     }
 
     /// Non-streaming: wait for the whole reply, then answer once.
-    private func completeReply(_ invocation: CLIInvocation, _ context: ChatContext, _ writer: ResponseWriter) async -> ClientActivity.Outcome {
+    private func completeReply(_ call: CLICall, _ context: ChatContext, _ writer: ResponseWriter) async -> ClientActivity.Outcome {
         var result: CLIResult?
         var failure: Error?
+        var answeredBy = ""
         do {
-            for try await event in ClaudeCLI.stream(invocation) {
+            let (session, number) = try await cliSessions.session(for: call.key)
+            answeredBy = Self.label(session, number)
+            for try await event in session.ask(call.message) {
                 if case .finished(let finished) = event { result = finished }
             }
         } catch {
             failure = error
         }
         if Task.isCancelled {
-            log.info("Client disconnected after \(context.elapsed); stopped the request")
+            log.info("Client disconnected after \(context.elapsed); stopped the request\(answeredBy)")
             return .disconnected
         }
         guard let result, !result.isError else {
             let failure = result.map(Failure.init(result:)) ?? Failure(error: failure)
-            log.error("\(failure.status) after \(context.elapsed): \(failure.message)")
+            log.error("\(failure.status) after \(context.elapsed): \(failure.message)\(answeredBy)")
             await writer.respond(status: failure.status, body: failure.body)
             return .failed
         }
         let text = context.jsonMode ? ReplyParser.stripFences(result.text) : result.text
         let toolCalls = context.hasTools ? ReplyParser.toolCalls(in: text) : nil
         context.remember(text)
-        logDone(context, result.usage, toolCalls)
+        logDone(context, result.usage, toolCalls, answeredBy)
         await writer.respond(status: 200, body: OpenAIResponse.completion(
             id: context.id, model: context.model, text: text, toolCalls: toolCalls, usage: result.usage))
         return .done
     }
 
     /// Streaming: forward text as server-sent events while Claude writes.
-    private func streamReply(_ invocation: CLIInvocation, _ context: ChatContext, _ writer: ResponseWriter) async -> ClientActivity.Outcome {
+    private func streamReply(_ call: CLICall, _ context: ChatContext, _ writer: ResponseWriter) async -> ClientActivity.Outcome {
         /// With tools or JSON mode the reply may have to be read whole before any of it can be sent.
         enum Mode { case forward, undecided, hold }
         var mode: Mode = context.jsonMode ? .hold : context.hasTools ? .undecided : .forward
@@ -340,6 +358,7 @@ public final class Gateway: @unchecked Sendable {
         var fullText = ""
         var result: CLIResult?
         var failure: Error?
+        var answeredBy = ""
         var keepAlive: Task<Void, Never>?
         defer { keepAlive?.cancel() }
 
@@ -362,7 +381,9 @@ public final class Gateway: @unchecked Sendable {
 
         do {
             do {
-                for try await event in ClaudeCLI.stream(invocation) {
+                let (session, number) = try await cliSessions.session(for: call.key)
+                answeredBy = Self.label(session, number)
+                for try await event in session.ask(call.message) {
                     switch event {
                     case .started:
                         break
@@ -393,12 +414,12 @@ public final class Gateway: @unchecked Sendable {
                 failure = error
             }
             if Task.isCancelled {
-                log.info("Client disconnected after \(context.elapsed); stopped the request")
+                log.info("Client disconnected after \(context.elapsed); stopped the request\(answeredBy)")
                 return .disconnected
             }
             guard let result, !result.isError else {
                 let failure = result.map(Failure.init(result:)) ?? Failure(error: failure)
-                log.error("\(failure.status) after \(context.elapsed): \(failure.message)")
+                log.error("\(failure.status) after \(context.elapsed): \(failure.message)\(answeredBy)")
                 if writer.hasResponded {
                     try await writer.write(Data("data: ".utf8) + failure.body + Data("\n\n".utf8))
                     try await writer.write(OpenAIResponse.done)
@@ -427,18 +448,20 @@ public final class Gateway: @unchecked Sendable {
             try await writer.write(OpenAIResponse.done)
             await writer.end()
             context.remember(fullText.isEmpty ? result.text : fullText)
-            logDone(context, result.usage, toolCalls)
+            logDone(context, result.usage, toolCalls, answeredBy)
             return .done
         } catch {
             // Writing failed: the client went away.
-            log.info("Client disconnected after \(context.elapsed); stopped the request")
+            log.info("Client disconnected after \(context.elapsed); stopped the request\(answeredBy)")
             return .disconnected
         }
     }
 
-    private func logDone(_ context: ChatContext, _ usage: TokenUsage, _ toolCalls: [ToolCall]?) {
+    private static func label(_ session: CLISession, _ request: Int) -> String { " (shared session \(session.number), request \(request))" }
+
+    private func logDone(_ context: ChatContext, _ usage: TokenUsage, _ toolCalls: [ToolCall]?, _ answeredBy: String) {
         let calls = toolCalls.map { ", tool calls: " + $0.map(\.name).joined(separator: ", ") } ?? ""
-        log.info("200 in \(context.elapsed), \(usage.prompt) + \(usage.completion) tokens\(calls)")
+        log.info("200 in \(context.elapsed), \(usage.prompt) + \(usage.completion) tokens\(calls)\(answeredBy)")
     }
 }
 

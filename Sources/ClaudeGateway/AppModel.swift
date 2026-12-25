@@ -67,6 +67,8 @@ final class AppModel {
         var title: String { rawValue.capitalized }
     }
 
+    /// From Info.plist. A bare development build has none.
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development build"
     static let defaultPort = 8086
     static let portRange = 1024...65535
 
@@ -96,7 +98,11 @@ final class AppModel {
                 syncModels()
                 refreshUsage()
             }
-            if claude.account == .signedOut { usage = nil }
+            if claude.account != oldValue.account { gateway.closeIdleSessions() }
+            if claude.account == .signedOut {
+                usage = nil
+                usageProblem = nil
+            }
         }
     }
     /// Shown while waiting for something the user does in Terminal.
@@ -139,6 +145,7 @@ final class AppModel {
     @ObservationIgnored let notifier = UsageNotifier()
     @ObservationIgnored private var alertTracker: UsageAlertTracker
     @ObservationIgnored private var awakeActivity: NSObjectProtocol?
+    @ObservationIgnored private var timerActivity: NSObjectProtocol?
     var appearance: Appearance {
         didSet {
             defaults.set(appearance.rawValue, forKey: "appearance")
@@ -188,10 +195,20 @@ final class AppModel {
     }
 
     func launch() {
+        log.info("Claude Gateway \(Self.version)")
         applyAppearance()
         refreshClaude()
         if startOnLaunch { start() }
         if usageAlerts { prepareAlerts() }
+        // Without this, macOS slows down the timers of an app that has no window open.
+        timerActivity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep, reason: "Serving requests and checking the usage")
+        Task {
+            while true {
+                try? await Task.sleep(for: Self.usageCheckInterval)
+                refreshUsage(ifOlderThan: Self.usageInterval)
+            }
+        }
         // The app can run for weeks while Claude Code updates itself, so look again now and then.
         Task {
             while true {
@@ -397,6 +414,10 @@ final class AppModel {
 
     /// Asking takes Claude Code about a second and no tokens. Still, a busy gateway needn't ask more often than this.
     static let usageInterval: TimeInterval = 60
+    /// Also ask this often while nothing happens here: the limits are shared with claude.ai and other apps.
+    private static let usageCheckInterval = Duration.seconds(300)
+    /// A first failure counts only if a second try fails too. Right after the Mac wakes, the network takes a moment.
+    private static let usageRetryDelay = Duration.seconds(15)
 
     /// Ask Claude Code how much of the limits is used, unless that was done less than `age` seconds ago.
     func refreshUsage(ifOlderThan age: TimeInterval = 0) {
@@ -405,15 +426,32 @@ final class AppModel {
         usageAsked = Date()
         Task {
             defer { isRefreshingUsage = false }
-            switch await Task.detached(operation: { Result { try ClaudeCLI.usage(executable: cli) } }).value {
+            func ask() async -> Result<ClaudeUsage, Error> {
+                await Task.detached { Result { try ClaudeCLI.usage(executable: cli) } }.value
+            }
+            var result = await ask()
+            if case .failure = result, usageProblem == nil {
+                try? await Task.sleep(for: Self.usageRetryDelay)
+                result = await ask()
+            }
+            guard claude.isSignedIn else { return }  // signed out meanwhile
+            switch result {
             case .success(let latest):
+                if usageProblem != nil {
+                    log.info("Usage checks work again")
+                    notifier.removeProblem()
+                }
                 usage = latest
                 usageDate = Date()
                 usageProblem = nil
                 alertIfDue()
             case .failure(let error):
-                if usageProblem == nil { log.warning("Could not get the usage from Claude Code: \(error.localizedDescription)") }
+                // Say it once, then stay quiet until a check works again.
+                let isNew = usageProblem == nil
                 usageProblem = error.localizedDescription
+                guard isNew else { return }
+                log.warning("Could not get the usage from Claude Code: \(error.localizedDescription)")
+                if usageAlerts { notify { try await $0.showProblem() } }
             }
         }
     }
@@ -440,12 +478,14 @@ final class AppModel {
                         week: usage?.limits.first { $0.kind == "weekly_all" }))
     }
 
-    private func show(_ alert: UsageAlert) {
+    private func show(_ alert: UsageAlert) { notify { try await $0.show(alert) } }
+
+    private func notify(_ show: @escaping @MainActor (UsageNotifier) async throws -> Void) {
         Task {
             alertsBlocked = await !notifier.requestPermission()
             guard !alertsBlocked else { return }
             do {
-                try await notifier.show(alert)
+                try await show(notifier)
             } catch {
                 log.warning("Could not show a notification: \(error.localizedDescription)")
             }

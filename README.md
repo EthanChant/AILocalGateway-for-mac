@@ -4,7 +4,9 @@ A small menu bar app that gives your other programs an **OpenAI-compatible API b
 
 Apps that can talk to "an OpenAI-compatible server" (Zed, translation plugins, dictation tools, agent frameworks) point at `http://127.0.0.1:8086/v1`. The gateway answers each request by running the [Claude Code](https://code.claude.com) CLI (`claude --print`), signed in with your Claude account.
 
-It is a native Swift app with no third-party dependencies: about 2 MB, one process, no bundled runtime.
+It is a native Swift app with no third-party dependencies: about 3 MB, one process, no bundled runtime.
+
+What changed in each version is in the [changelog](CHANGELOG.md). Settings and the menu bar menu show the version you have.
 
 > Unofficial project, not affiliated with or endorsed by Anthropic. "Claude" is a trademark of Anthropic. Requests run under your own Claude account and its usage limits; make sure your use fits Anthropic's terms.
 
@@ -103,7 +105,7 @@ A current model is remembered by its short name, so if you pick Opus, a newer Op
 
 ### Who is being served
 
-Below that, the pane lists the clients of the last hour and what they are running. While clients choose, there is a row for each model and effort a client uses, and **(default)** marks a model or effort the client didn't ask for. **Started** is when the newest request started; the newest is on top, and clicking a column heading sorts by it.
+Below that, the pane lists the clients of the last hour and what they are running. While clients choose, there is a row for each model and effort a client uses, and **(default)** marks a model or effort the client didn't ask for. **Started** is when the newest request started; the newest is on top, and clicking a column heading sorts by it. A row is in colour while a request runs.
 
 - **Apps on this Mac** appear by name. The gateway asks macOS which program is at the other end of the connection. Safari and apps with web views share one system process, so they can't be told apart, and apps of other users of the Mac can't be seen; those show the name they send, if any.
 - **Network devices** appear by the name of their API key, with their IP address. Give each device its own key, with a name, to tell them apart (a key added without a name is called "Key").
@@ -155,7 +157,9 @@ Web pages are treated like network devices: a request with a website's `Origin` 
 
 The Overview pane has a meter for each limit of your subscription (the current session and the week), with the time it resets, and says whether you have usage credits. The menu bar menu shows the percentages too. They cover your whole Claude account, not just the gateway.
 
-The numbers come from Claude Code, in a separate short call that uses no tokens and never holds up a reply. The app asks when it starts, after requests (at most once a minute, however many there are), and every five minutes while the Overview pane is visible. An idle gateway with its window closed asks nothing.
+The numbers come from Claude Code, in a separate short call that uses no tokens and never holds up a reply. The app asks when it starts, after requests (at most once a minute, however many there are), and every five minutes, also while the gateway is idle and its window is closed.
+
+If a check fails, and a second try 15 seconds later fails too, one notification says so. After that the app stays quiet until a check works again; then the usual notifications are back. The meters keep the last numbers meanwhile.
 
 **Notifications.** As the current session fills up, a system notification tells you, once per level and session:
 
@@ -192,7 +196,10 @@ Settings are stored in the app's preferences; API keys in `~/Library/Application
 - Each request becomes one `claude --print` call with `stream-json` output. The client's system messages go in as the system prompt (replacing Claude Code's), and the conversation is the input.
 - The CLI runs with no tools and without this Mac's Claude Code settings, CLAUDE.md files, skills, MCP servers or saved sessions, from an empty folder.
 - The gateway adds instructions only when the client asks for a feature that needs them: how to answer with tool calls (when `tools` are sent), "reply with JSON" (for `response_format`), and one line explaining the transcript layout (when the conversation has several turns).
-- Each call starts a new CLI process, which takes about a third of a second. The gateway answers the moment Claude's reply ends and stops the CLI there, skipping the CLI's own after-turn work. A short reply takes about 1.5 seconds in all.
+- **Sessions.** A CLI process stays open for 30 seconds after its last reply and answers the same client's next request, which saves the half second or so it takes to start. It is shared only by requests from the same IP address with the same API key, model, effort and system prompt; on this Mac, where no key is needed, also from the same app. Requests at the same time get a session each. The log says which one answered: `(shared session 1, request 5)`.
+- Nothing carries over between requests in a session: the conversation is cleared after every reply. That adds about 120 tokens to each request after the first. At most six idle sessions stay open, at about 160 MB each.
+- Nothing is saved to disk. The CLI runs with `--no-session-persistence`, so it writes no transcripts, and the gateway's log never contains messages or replies.
+- Paths such as `@/some/file` in a client's text stay text. Claude Code would otherwise replace them with the file from this Mac.
 - The HTTP server is built on Apple's Network framework; the window is SwiftUI.
 
 ### What Claude Code still adds
@@ -207,7 +214,7 @@ Two effects to know about. Asked who it is or what it can do, Claude may describ
 
 ## Known limits
 
-- **About 1.5 seconds per short reply.** Starting the CLI and reaching the model set a floor that a per-request gateway can't go below. Clients that translate live, one line at a time, may feel it.
+- **About a second per short reply.** The first request of a client takes 1 to 1.5 seconds, the next ones in the same session 0.6 to 1. Clients that translate live, one line at a time, may feel it.
 - **Every account on the Mac can use it.** `127.0.0.1` is shared by all users logged in to the Mac, and local requests need no key.
 - **Usage counts against your subscription.** Each request also carries the roughly 560 tokens described above.
 - **Built for the Mac it runs on.** The app is signed ad hoc, not notarized, so it is meant to be built locally.
@@ -239,6 +246,7 @@ Sources/GatewayCore/      the gateway, no UI
   ClaudeCLI.swift                finds and runs the claude CLI
   Gateway.swift                  routing, access rules, chat completions
   Clients.swift                  who sent a request, and what each client runs
+  CLISession.swift               open CLI processes and who shares them
   Models.swift, Stores.swift     model catalog, API keys, log, sessions
 Sources/ClaudeGateway/    the menu bar app (AppKit + SwiftUI)
 Tests/GatewayCoreTests/

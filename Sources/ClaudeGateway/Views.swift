@@ -223,14 +223,8 @@ private struct UsageSection: View {
             }
         }
         .task {
-            // Requests bring the numbers up to date by themselves. This is for use elsewhere, such as claude.ai,
-            // and only while someone can see it.
-            while !Task.isCancelled {
-                if NSApp.windows.contains(where: { $0.canBecomeMain && $0.occlusionState.contains(.visible) }) {
-                    model.refreshUsage(ifOlderThan: AppModel.usageInterval)
-                }
-                try? await Task.sleep(for: .seconds(300))
-            }
+            // The app checks every five minutes by itself. Someone looking gets newer numbers.
+            model.refreshUsage(ifOlderThan: AppModel.usageInterval)
         }
     }
 
@@ -405,23 +399,24 @@ struct ServingPane: View {
         Group {
             if catalog.overridesClients {
                 Table(byClient.sorted(using: order), sortOrder: $order) {
-                    TableColumn("Client", value: \.client.name) { ClientName(client: $0.client) }.width(min: 100, ideal: 150)
-                    TableColumn("Client IP", value: \.client.place) { Text($0.client.place) }.width(min: 90, ideal: 110)
+                    TableColumn("Client", value: \.client.name) { ClientName(activity: $0) }.width(min: 100, ideal: 150)
+                    TableColumn("Client IP", value: \.client.place) { Text($0.client.place).running($0, .yellow) }.width(min: 90, ideal: 110)
                     TableColumn("Requests", value: \.requests) { Text("\($0.requests)") }.width(min: 60, ideal: 64)
                     TableColumn("Started", value: \.lastStarted) { StartTime(date: $0.lastStarted) }.width(min: 70, ideal: 90)
                     TableColumn("Status") { ActivityStatus(activity: $0, now: now) }.width(min: 112, ideal: 130)
                 }
             } else {
                 Table(activity.sorted(using: order), sortOrder: $order) {
-                    TableColumn("Client", value: \.client.name) { ClientName(client: $0.client) }.width(min: 70, ideal: 78)
-                    TableColumn("Client IP", value: \.client.place) { Text($0.client.place) }.width(min: 84, ideal: 100)
+                    TableColumn("Client", value: \.client.name) { ClientName(activity: $0) }.width(min: 70, ideal: 78)
+                    TableColumn("Client IP", value: \.client.place) { Text($0.client.place).running($0, .yellow) }.width(min: 84, ideal: 100)
                     TableColumn("Model", value: \.model) { item in
                         Sourced(text: item.model, source: item.modelSource, help: item.unknownModel.map { "The client asked for \"\($0)\", which doesn't exist" })
+                            .running(item, .gold)
                     }
                     .width(min: 118, ideal: 122)
                     TableColumn("Effort") { item in
                         if let effort = item.effort {
-                            Sourced(text: ModelCatalog.label(forEffort: effort), source: item.effortSource)
+                            Sourced(text: ModelCatalog.label(forEffort: effort), source: item.effortSource).running(item, .gold)
                         } else {
                             Text("–").help("\(item.model) has no effort setting")
                         }
@@ -440,9 +435,34 @@ struct ServingPane: View {
     }
 }
 
+/// The colours of a row while its request runs. The dark appearance has the bright ones; on white they need to be deeper.
+private enum RunningColor {
+    case teal, yellow, gold, green
+
+    var color: Color {
+        let (light, dark): ((Double, Double, Double), (Double, Double, Double)) = switch self {
+        case .teal: ((0.00, 0.47, 0.50), (0.25, 0.80, 0.85))
+        case .yellow: ((0.55, 0.44, 0.00), (1.00, 0.88, 0.25))
+        case .gold: ((0.70, 0.42, 0.00), (0.93, 0.66, 0.20))
+        case .green: ((0.08, 0.50, 0.20), (0.30, 0.82, 0.40))
+        }
+        return Color(nsColor: NSColor(name: nil) { appearance in
+            let (red, green, blue) = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: red, green: green, blue: blue, alpha: 1)
+        })
+    }
+}
+
+private extension View {
+    /// Colour a cell while the row has a request running.
+    func running(_ activity: ClientActivity, _ color: RunningColor) -> some View {
+        foregroundStyle(activity.running > 0 ? color.color : Color.primary)
+    }
+}
+
 private struct ClientName: View {
-    let client: Client
-    var body: some View { Text(client.name).help(client.userAgent ?? client.name) }
+    let activity: ClientActivity
+    var body: some View { Text(activity.client.name).running(activity, .teal).help(activity.client.userAgent ?? activity.client.name) }
 }
 
 /// A model or effort, marked if the client didn't ask for it.
@@ -475,12 +495,12 @@ private struct ActivityStatus: View {
     var body: some View {
         HStack(spacing: 6) {
             Circle().fill(color).frame(width: 8, height: 8)
-            Text(text).monospacedDigit()
+            Text(text).monospacedDigit().running(activity, .green)
         }
     }
 
     private var color: Color {
-        if activity.running > 0 { return .green }
+        if activity.running > 0 { return RunningColor.green.color }
         return activity.outcome == .failed ? .red : Color.secondary.opacity(0.4)
     }
 
@@ -791,6 +811,7 @@ struct SettingsPane: View {
                 Picker("Appearance", selection: $model.appearance) {
                     ForEach(AppModel.Appearance.allCases) { Text($0.title).tag($0) }
                 }
+                LabeledContent("Version") { Text(AppModel.version).textSelection(.enabled) }
             }
         }
         .formStyle(.grouped)

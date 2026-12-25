@@ -132,6 +132,23 @@ private let local = RemoteAddress(host: "127.0.0.1", isLoopback: true)
         #expect(content[1]["type"] as? String == "image")
     }
 
+    @Test func textsThatLookLikeCommandsReachTheModel() throws {
+        func sent(_ text: String) throws -> String? {
+            let built = PromptBuilder.build(messages: [["role": "user", "content": text]])
+            let line = try JSONSerialization.jsonObject(with: PromptBuilder.cliInput(for: built)) as? JSONObject
+            return (line?["message"] as? JSONObject)?["content"] as? String
+        }
+        #expect(try sent("/clear") == "User: /clear")
+        #expect(try sent(" \n/cost") == "User:  \n/cost")
+        #expect(try sent("Either/or") == "Either/or")
+    }
+
+    @Test func savedUsageNumbersAreNotLive() {
+        #expect(ClaudeUsage.isLive(["rate_limits": ["limits": [], "five_hour": ["utilization": 1]]]))
+        #expect(!ClaudeUsage.isLive(["rate_limits": ["five_hour": ["utilization": 1]]]))
+        #expect(!ClaudeUsage.isLive([:]))
+    }
+
     @Test func veryLongSystemPromptMovesIntoTheInput() {
         let long = String(repeating: "x", count: PromptBuilder.maxSystemArgumentBytes + 1)
         let built = PromptBuilder.build(messages: [["role": "system", "content": long], ["role": "user", "content": "hi"]])

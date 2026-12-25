@@ -117,6 +117,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         menu.addItem(.separator())
         menu.addItem(item("Open Claude Gateway", #selector(openWindow)))
         menu.addItem(.separator())
+        let version = NSMenuItem(title: "Version \(AppModel.version)", action: nil, keyEquivalent: "")
+        version.isEnabled = false
+        menu.addItem(version)
         menu.addItem(item("Quit Claude Gateway", #selector(quit), key: "q"))
     }
 

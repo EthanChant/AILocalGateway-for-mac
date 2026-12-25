@@ -2,46 +2,60 @@ import Foundation
 import Testing
 @testable import GatewayCore
 
-/// A stand-in for the `claude` command. It records its arguments and input, then prints stream-json
-/// like the real CLI. The prompt picks the behaviour.
+/// A stand-in for the `claude` command. Like the real one it answers one stream-json message after another until its
+/// input closes. It records its arguments and its latest message. The prompt picks the behaviour.
 private let fakeCLI = #"""
 #!/bin/sh
-input=$(cat)
-if [ -n "$FAKE_CLAUDE_DUMP" ]; then
-  { for a in "$@"; do printf 'arg:%s\n' "$a"; done
-    printf 'apikey:%s\n' "${ANTHROPIC_API_KEY-unset}"
-    printf 'input:%s\n' "$input"; } > "$FAKE_CLAUDE_DUMP"
-fi
 delta() { printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"%s"}}}\n' "$1"; }
 result() { printf '{"type":"result","subtype":"success","is_error":%s,"result":"%s","usage":{"input_tokens":7,"cache_read_input_tokens":3,"output_tokens":5}}\n' "$1" "$2"; }
-echo '{"type":"system","subtype":"init","model":"claude-sonnet-5-5"}'
-case "$input" in
-  *MODE_AUTH*)
-    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Not logged in"}]},"error":"authentication_failed"}'
-    result true "Not logged in" ;;
-  *MODE_CRASH*)
-    echo "something broke" >&2
-    exit 3 ;;
-  *MODE_SLOW*)
-    echo '{"type":"stream_event","event":{"type":"message_start"}}'
-    exec sleep 30 ;;
-  *MODE_TOOL*)
-    echo '{"type":"stream_event","event":{"type":"message_start"}}'
-    delta '{\"tool_calls\": [{\"name\": \"get_weather\", '
-    delta '\"arguments\": {\"city\": \"Oslo\"}}]}'
-    result false '{\"tool_calls\": [{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\"}}]}' ;;
-  *MODE_JSON*)
-    echo '{"type":"stream_event","event":{"type":"message_start"}}'
-    delta '```json\n{\"ok\": true}\n```'
-    result false '```json\n{\"ok\": true}\n```' ;;
-  *)
-    # Like the real CLI: the reply ends with message_delta, and the process only exits seconds later.
-    echo '{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":7,"cache_read_input_tokens":3,"output_tokens":1}}}}'
-    delta 'Hello'
-    delta ' world'
-    echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}}'
-    exec sleep 20 ;;
-esac
+forgets=yes
+context=""
+while IFS= read -r input; do
+  case "$input" in
+    *'"\/clear"'*|*'"/clear"'*)
+      if [ $forgets = yes ]; then context=""; echo '{"type":"conversation_reset"}'; fi
+      result false ''
+      continue ;;
+  esac
+  context="$context$input"
+  if [ -n "$FAKE_CLAUDE_DUMP" ]; then
+    { for a in "$@"; do printf 'arg:%s\n' "$a"; done
+      printf 'apikey:%s\n' "${ANTHROPIC_API_KEY-unset}"
+      printf 'attachments off:%s\n' "$CLAUDE_CODE_DISABLE_ATTACHMENTS"
+      printf 'pid:%s\n' "$$"
+      printf 'input:%s\n' "$context"; } > "$FAKE_CLAUDE_DUMP"
+  fi
+  echo '{"type":"system","subtype":"init","model":"claude-sonnet-5-5"}'
+  case "$input" in
+    *MODE_AUTH*)
+      echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Not logged in"}]},"error":"authentication_failed"}'
+      result true "Not logged in" ;;
+    *MODE_CRASH*)
+      echo "something broke" >&2
+      exit 3 ;;
+    *MODE_SLOW*)
+      echo '{"type":"stream_event","event":{"type":"message_start"}}'
+      exec sleep 30 ;;
+    *MODE_TOOL*)
+      echo '{"type":"stream_event","event":{"type":"message_start"}}'
+      delta '{\"tool_calls\": [{\"name\": \"get_weather\", '
+      delta '\"arguments\": {\"city\": \"Oslo\"}}]}'
+      result false '{\"tool_calls\": [{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\"}}]}' ;;
+    *MODE_JSON*)
+      echo '{"type":"stream_event","event":{"type":"message_start"}}'
+      delta '```json\n{\"ok\": true}\n```'
+      result false '```json\n{\"ok\": true}\n```' ;;
+    *)
+      case "$input" in *MODE_KEEPS_CONTEXT*) forgets=no ;; esac
+      # Like the real CLI: the reply ends with message_delta, and the turn a little later with result.
+      echo '{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":7,"cache_read_input_tokens":3,"output_tokens":1}}}}'
+      delta 'Hello'
+      delta ' world'
+      case "$input" in *MODE_PAUSE*) sleep 1 ;; esac
+      echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}}'
+      result false 'Hello world' ;;
+  esac
+done
 """#
 
 /// Starts a gateway on a free port, backed by the fake CLI.
@@ -63,6 +77,9 @@ private final class TestGateway {
 
         gateway = Gateway(keys: KeyStore(file: directory.appendingPathComponent("keys.json")), log: LogStore())
         gateway.cliPath = cli
+        // Stop sessions of earlier tests from counting here.
+        RunningProcesses.shared.terminateAll()
+        try await waitUntil { RunningProcesses.shared.count == 0 }
         var chosen: UInt16 = 0
         for _ in 0..<20 {
             let candidate = UInt16.random(in: 20000...60000)
@@ -107,6 +124,8 @@ private final class TestGateway {
         }
         return events
     }
+
+    var logLines: [String] { gateway.log.entries(from: 0).map(\.message) }
 
     var dumped: [String] {
         (try? String(contentsOf: dump, encoding: .utf8))?.components(separatedBy: "\n") ?? []
@@ -161,7 +180,8 @@ private func deltas(_ events: [String]) -> [JSONObject] {
         #expect(usage?["total_tokens"] as? Int == 15)
 
         let dumped = server.dumped
-        #expect(dumped.contains("input:Hi there"))
+        #expect(dumped.contains { $0.hasPrefix("input:") && $0.contains("\"Hi there\"") })
+        #expect(dumped.contains("attachments off:1"))  // or "@/some/file" in a text would send that file
         #expect(dumped.contains("arg:claude-opus-5-6"))
         #expect(dumped.contains("arg:--no-session-persistence"))
         #expect(!dumped.joined().contains("WebSearch"))  // none of Claude Code's tools
@@ -172,8 +192,6 @@ private func deltas(_ events: [String]) -> [JSONObject] {
         #expect(dumped.contains("arg:medium"))  // the default level
         #expect(dumped.contains("apikey:unset"))  // the API key never reaches the CLI
         #expect(server.gateway.requestCount == 1)
-        // The gateway answers when the reply ends and stops the CLI, without waiting for it to exit.
-        try await waitUntil { RunningProcesses.shared.count == 0 }
         await server.stop()
     }
 
@@ -267,10 +285,93 @@ private func deltas(_ events: [String]) -> [JSONObject] {
         _ = try await server.json("/v1/chat/completions", body: chat("First", ["session_id": "s1"]))
         _ = try await server.json("/v1/chat/completions", body: chat("Second", ["session_id": "s1"]))
         let input = server.dumped.joined(separator: "\n")
-        #expect(input.contains("input:User: First"))
+        #expect(input.contains("User: First"))
         #expect(input.contains("Assistant: Hello world"))
         #expect(input.contains("User: Second"))
         await server.stop()
+    }
+
+    @Test func aClientsRequestsShareASession() async throws {
+        let server = try await TestGateway()
+        /// The process that answered, and what it had been told by then.
+        func ask(_ text: String, _ options: JSONObject = [:], key: String? = nil) async throws -> (pid: String, input: String) {
+            let headers = key.map { ["Authorization": "Bearer \($0)"] } ?? [:]
+            let (status, _) = try await server.json("/v1/chat/completions", body: chat(text, options), headers: headers)
+            #expect(status == 200)
+            let dumped = server.dumped
+            // Free again as soon as the CLI has cleared the conversation.
+            try await waitUntil { server.gateway.cliSessions.allFree }
+            return (dumped.first { $0.hasPrefix("pid:") } ?? "", dumped.first { $0.hasPrefix("input:") } ?? "")
+        }
+        let first = try await ask("One")
+        let second = try await ask("Two")
+        #expect(second.pid == first.pid)
+        // Also when the next request comes the moment the reply is there.
+        for text in ["a", "b", "c"] { _ = try await server.json("/v1/chat/completions", body: chat(text)) }
+        #expect(server.gateway.cliSessions.count == 1)
+        try await waitUntil { server.gateway.cliSessions.allFree }
+        #expect(second.input.contains("Two") && !second.input.contains("One"))  // nothing carries over
+        #expect(server.logLines.contains { $0.hasSuffix("(shared session 1, request 2)") })
+
+        // Another model, effort, system prompt or API key gets a session of its own.
+        var others = [try await ask("x", ["model": "opus"]).pid, try await ask("x", ["reasoning_effort": "high"]).pid]
+        others.append(try await ask("x", key: "key-one").pid)
+        others.append(try await ask("x", key: "key-two").pid)
+        others.append(try await ask("x", ["messages": [["role": "system", "content": "Be brief"], ["role": "user", "content": "x"]]]).pid)
+        #expect(Set(others + [first.pid]).count == 6)
+        #expect(try await ask("Three").pid == first.pid)
+        #expect(server.logLines.contains { $0.hasSuffix("(shared session 1, request 6)") })
+        #expect(server.gateway.cliSessions.count == 6)
+
+        server.gateway.closeIdleSessions()
+        try await waitUntil { RunningProcesses.shared.count == 0 }
+        await server.stop()
+    }
+
+    @Test func requestsAtTheSameTimeGetSeparateSessions() async throws {
+        let server = try await TestGateway()
+        async let one = server.json("/v1/chat/completions", body: chat("MODE_PAUSE"))
+        async let two = server.json("/v1/chat/completions", body: chat("MODE_PAUSE"))
+        #expect(try await (one.0, two.0) == (200, 200))
+        #expect(server.gateway.cliSessions.count == 2)
+        await server.stop()
+    }
+
+    @Test func sessionsCloseWhenIdleAndWhenTheyCannotForget() async throws {
+        let server = try await TestGateway()
+        server.gateway.cliSessions.idleTimeout = 0.5
+        _ = try await server.json("/v1/chat/completions", body: chat("Hi"))
+        try await waitUntil { server.gateway.cliSessions.allFree }
+        #expect(RunningProcesses.shared.count == 1)
+        try await waitUntil { RunningProcesses.shared.count == 0 }
+
+        server.gateway.cliSessions.idleTimeout = 30
+        _ = try await server.json("/v1/chat/completions", body: chat("MODE_KEEPS_CONTEXT"))
+        try await waitUntil { RunningProcesses.shared.count == 0 }
+        // Nor is a session used again after an error.
+        _ = try await server.json("/v1/chat/completions", body: chat("MODE_AUTH"))
+        try await waitUntil { RunningProcesses.shared.count == 0 }
+        await server.stop()
+    }
+
+    @Test func fewIdleSessionsStayOpen() async throws {
+        let server = try await TestGateway()
+        for number in 0..<(CLISessionPool.maxIdle + 3) {
+            _ = try await server.json("/v1/chat/completions", body: chat("Hi"), headers: ["Authorization": "Bearer key-\(number)"])
+            try await waitUntil { server.gateway.cliSessions.allFree }
+        }
+        #expect(server.gateway.cliSessions.count == CLISessionPool.maxIdle)
+        await server.stop()
+    }
+
+    @Test func differentDevicesNeverShareASession() {
+        func owner(_ host: String, _ key: String, name: String = "Key") -> String {
+            Gateway.sessionOwner(Client(name: name, place: host), RemoteAddress(host: host, isLoopback: host == "127.0.0.1"), key)
+        }
+        #expect(owner("192.0.2.1", "a") == owner("192.0.2.1", "a"))
+        #expect(owner("192.0.2.1", "a") != owner("192.0.2.2", "a"))
+        #expect(owner("192.0.2.1", "a") != owner("192.0.2.1", "b"))
+        #expect(owner("127.0.0.1", "", name: "Zed") != owner("127.0.0.1", "", name: "curl"))
     }
 
     @Test func errors() async throws {

@@ -38,6 +38,19 @@ final class UsageNotifier: NSObject, UNUserNotificationCenterDelegate {
         try await center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 
+    private static let problemID = "usage-problem"
+
+    /// Tell the user that the usage can't be checked, so no alerts will come.
+    func showProblem() async throws {
+        guard let center else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Can't check your Claude usage"
+        content.body = "Usage notifications are paused until a check works again."
+        try await center.add(UNNotificationRequest(identifier: Self.problemID, content: content, trigger: nil))
+    }
+
+    func removeProblem() { center?.removeDeliveredNotifications(withIdentifiers: [Self.problemID]) }
+
     static func color(forLevel level: Int) -> NSColor {
         switch level {
         case ..<50: return NSColor(srgbRed: 0.20, green: 0.66, blue: 0.33, alpha: 1)  // green

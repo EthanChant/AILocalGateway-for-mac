@@ -43,20 +43,6 @@ public enum CLIError: LocalizedError {
     }
 }
 
-public struct CLIInvocation: Sendable {
-    public var executable: URL
-    public var arguments: [String]
-    public var extraEnvironment: [String: String] = [:]
-    public var input: Data
-
-    public init(executable: URL, arguments: [String], extraEnvironment: [String: String] = [:], input: Data) {
-        self.executable = executable
-        self.arguments = arguments
-        self.extraEnvironment = extraEnvironment
-        self.input = input
-    }
-}
-
 public enum ClaudeCLI {
     /// Hard limit for one CLI call.
     public static let timeout: TimeInterval = 15 * 60
@@ -95,7 +81,7 @@ public enum ClaudeCLI {
     // MARK: Environment
 
     /// Environment for the CLI: ours, minus API credentials so the subscription sign-in is used.
-    public static func environment(extra: [String: String] = [:]) -> [String: String] {
+    public static func environment() -> [String: String] {
         var environment = ProcessInfo.processInfo.environment
         for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] { environment[name] = nil }
         // If the app was started from inside a Claude Code session, that session's variables would make
@@ -106,7 +92,9 @@ public enum ClaudeCLI {
         where (name.hasPrefix("CLAUDE_") && name != "CLAUDE_CONFIG_DIR") || name == "CLAUDECODE" || name == "AI_AGENT" {
             environment[name] = nil
         }
-        return environment.merging(extra) { _, new in new }
+        // Otherwise the CLI replaces "@/some/file" in a client's text with that file from this Mac.
+        environment["CLAUDE_CODE_DISABLE_ATTACHMENTS"] = "1"
+        return environment
     }
 
     /// An empty folder to run the CLI from, so Claude sees no project files.
@@ -162,94 +150,6 @@ public enum ClaudeCLI {
         )
     }
 
-    // MARK: Streaming a request
-
-    /// Run `claude --print` with stream-json output and yield its events.
-    /// Ending the stream early (or cancelling the task that reads it) stops the CLI.
-    public static func stream(_ invocation: CLIInvocation) -> AsyncThrowingStream<CLIEvent, Error> {
-        AsyncThrowingStream { continuation in
-            let process = Process()
-            process.executableURL = invocation.executable
-            process.arguments = invocation.arguments
-            process.environment = environment(extra: invocation.extraEnvironment)
-            process.currentDirectoryURL = workingDirectory
-            let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
-            process.standardInput = stdin
-            process.standardOutput = stdout
-            process.standardError = stderr
-
-            let state = StreamState()
-            let finished = DispatchGroup()  // stdout closed, stderr closed, process exited
-            for _ in 0..<3 { finished.enter() }
-
-            stdout.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                guard !data.isEmpty else {
-                    handle.readabilityHandler = nil
-                    finished.leave()
-                    return
-                }
-                for line in state.lines(adding: data) {
-                    guard let event = state.event(fromLine: line) else { continue }
-                    continuation.yield(event)
-                    // The reply is complete. Ending the stream here stops the CLI (see onTermination) before
-                    // its own after-turn work, which would add a couple of seconds and another model call.
-                    if case .finished = event { continuation.finish() }
-                }
-            }
-            stderr.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                guard !data.isEmpty else {
-                    handle.readabilityHandler = nil
-                    finished.leave()
-                    return
-                }
-                state.addErrorOutput(data)
-            }
-            process.terminationHandler = { process in
-                RunningProcesses.shared.remove(process)
-                finished.leave()
-            }
-
-            do {
-                try process.run()
-            } catch {
-                stdout.fileHandleForReading.readabilityHandler = nil
-                stderr.fileHandleForReading.readabilityHandler = nil
-                continuation.finish(throwing: CLIError.launchFailed(error.localizedDescription))
-                return
-            }
-            RunningProcesses.shared.add(process)
-            if !process.isRunning { RunningProcesses.shared.remove(process) }  // it may have exited already
-
-            DispatchQueue.global().async {
-                // Fails harmlessly if the CLI exited before reading its input.
-                try? stdin.fileHandleForWriting.write(contentsOf: invocation.input)
-                try? stdin.fileHandleForWriting.close()
-            }
-            let timer = DispatchWorkItem {
-                state.markTimedOut()
-                if process.isRunning { process.terminate() }
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
-
-            finished.notify(queue: .global()) {
-                timer.cancel()
-                if state.sawResult {
-                    continuation.finish()
-                } else if state.timedOut {
-                    continuation.finish(throwing: CLIError.timedOut)
-                } else {
-                    let detail = state.errorOutput.isEmpty ? "exit code \(process.terminationStatus)" : state.errorOutput
-                    continuation.finish(throwing: CLIError.failed(detail))
-                }
-            }
-            continuation.onTermination = { _ in
-                if process.isRunning { process.terminate() }
-            }
-        }
-    }
-
     // MARK: Questions to Claude Code itself
 
     /// Ask Claude Code for its model list: the one its own model picker shows, with each model's effort levels.
@@ -269,6 +169,7 @@ public enum ClaudeCLI {
         guard let response = controlResponses(output.stdout).first, let usage = ClaudeUsage(response) else {
             throw CLIError.failed(output.stderr.isEmpty ? "Claude Code did not report the usage" : output.stderr)
         }
+        guard ClaudeUsage.isLive(response) else { throw CLIError.failed("Claude Code couldn't reach the server") }
         return usage
     }
 
@@ -313,41 +214,26 @@ public enum ClaudeCLI {
     }
 }
 
-/// Parses the CLI's stream-json lines. Shared between the pipe-reading callbacks, hence the lock.
+/// Parses the CLI's stream-json lines for one request. Shared between the pipe-reading callbacks, hence the lock.
 final class StreamState: @unchecked Sendable {
     private let lock = NSLock()
-    private var pending = Data()
     private var errorData = Data()
     private var errorKind: String?
     private var result = false
-    private var timeout = false
+    private var ended = false
+    private var cleared = false
     private var messageText = ""  // text of the message being written
     private var messageInput = 0  // its input tokens
     private var usage = TokenUsage()  // completed messages so far
 
-    var sawResult: Bool { lock.withLock { result } }
-    var timedOut: Bool { lock.withLock { timeout } }
+    /// The CLI is done with the request. This can be a little later than the end of the reply.
+    var turnEnded: Bool { lock.withLock { ended } }
     var errorOutput: String {
         lock.withLock { String(decoding: errorData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
     }
 
-    func markTimedOut() { lock.withLock { timeout = true } }
-
     func addErrorOutput(_ data: Data) {
         lock.withLock { if errorData.count < 16 * 1024 { errorData.append(data) } }
-    }
-
-    /// Add bytes from stdout and return the complete lines now available.
-    func lines(adding data: Data) -> [Data] {
-        lock.withLock {
-            pending.append(data)
-            var lines: [Data] = []
-            while let newline = pending.firstIndex(of: 0x0A) {
-                lines.append(pending.subdata(in: pending.startIndex..<newline))
-                pending.removeSubrange(pending.startIndex...newline)
-            }
-            return lines
-        }
     }
 
     func event(fromLine line: Data) -> CLIEvent? {
@@ -400,7 +286,10 @@ final class StreamState: @unchecked Sendable {
             func count(_ key: String) -> Int { (usage[key] as? NSNumber)?.intValue ?? 0 }
             // Reached when the reply's end was not seen above: errors, and CLIs without partial messages.
             let (kind, alreadyFinished): (String?, Bool) = lock.withLock {
-                defer { result = true }
+                defer {
+                    result = true
+                    ended = true
+                }
                 return (errorKind, result)
             }
             if alreadyFinished { return nil }
@@ -413,6 +302,24 @@ final class StreamState: @unchecked Sendable {
                     completion: count("output_tokens")
                 )
             ))
+        default:
+            return nil
+        }
+    }
+}
+
+extension StreamState {
+    enum Clearing { case cleared, failed }
+
+    /// Follow the answer to "/clear". Nil until it is complete.
+    func clearing(_ line: Data) -> Clearing? {
+        guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return nil }
+        switch object["type"] as? String {
+        case "conversation_reset":
+            lock.withLock { cleared = true }
+            return nil
+        case "result":
+            return lock.withLock { cleared } ? .cleared : .failed
         default:
             return nil
         }

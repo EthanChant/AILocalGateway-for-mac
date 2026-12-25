@@ -52,6 +52,10 @@ public struct ClaudeUsage: Equatable, Sendable {
             : date.formatted(.dateTime.weekday(.wide).hour().minute())
     }
 
+    /// False for numbers Claude Code saved earlier. It answers with those, without any error, when it can't reach
+    /// the server; only the list of limits is missing then.
+    static func isLive(_ response: [String: Any]) -> Bool { (response["rate_limits"] as? [String: Any])?["limits"] is [Any] }
+
     init(limits: [Limit]) { self.limits = limits }
 
     /// Read the answer to a `get_usage` request. Nil if there are no limits, as with an API key sign-in.
