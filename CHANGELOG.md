@@ -2,6 +2,12 @@
 
 The version is set in `Resources/Info.plist`. Raise both numbers there for each release: `CFBundleShortVersionString` (the version) and `CFBundleVersion` (the build, plus one).
 
+## 1.2.1 (2026-12-25)
+
+- **Privacy:** requests no longer contain your account's email address, or the working folder, shell and macOS version of this Mac. Earlier versions send them, and any client could ask for them, so please update.
+- Each new Claude Code version is checked for this before it is used. If it adds personal details, requests are blocked.
+- Requests are some 500 tokens smaller as a result.
+
 ## 1.2.0 (2026-12-25)
 
 - **Security:** a path such as `@/some/file` in a client's text no longer makes Claude Code read that file from this Mac. Earlier versions do this, so please update.

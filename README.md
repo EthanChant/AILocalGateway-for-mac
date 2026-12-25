@@ -202,15 +202,17 @@ Settings are stored in the app's preferences; API keys in `~/Library/Application
 - Paths such as `@/some/file` in a client's text stay text. Claude Code would otherwise replace them with the file from this Mac.
 - The HTTP server is built on Apple's Network framework; the window is SwiftUI.
 
-### What Claude Code still adds
+### Privacy
 
-The CLI inserts three things into every request that the gateway cannot switch off. Together they cost about 560 input tokens:
+Claude Code normally tells the model your account's email address, the working folder, and your shell and macOS version, and any client could ask for them. The gateway keeps all of that out:
 
-- One line of identity: "You are a Claude agent, built on Anthropic's Claude Agent SDK."
-- A note with the email address of the signed-in Claude account, marked as private.
-- An environment block: the (empty, temporary) working folder, platform, shell, OS version, the model's name and today's date.
+- Claude Code runs with a configuration folder of the gateway's own (`~/Library/Application Support/Claude Gateway/claude`), in which your email address, name and organization name are blank. Your normal Claude Code settings aren't touched, and the sign-in stays where it is.
+- The description of this Mac is switched off, and so is Claude Code's telemetry for these requests.
+- **Every Claude Code version is checked first.** Claude Code updates itself, and an update could change this. So the gateway lets each new version send two test requests to the gateway instead of to Claude (a few seconds, no tokens) and looks for your email address, name and folders in them. If it finds any, or can't finish the check, it blocks requests and says so in the Overview pane and the log.
 
-Two effects to know about. Asked who it is or what it can do, Claude may describe itself as an agent with a shell and file tools, which it does not have here. And a client can ask Claude for the details above, including the account email, so think before giving network access to devices you don't control.
+What Claude Code still adds: one line of identity ("You are a Claude agent, built on Anthropic's Claude Agent SDK.") and today's date, about 50 tokens in all, and from the second request in a session on a note that the conversation was cleared, about 120 more. Asked who it is, Claude may therefore call itself an agent.
+
+Anthropic still knows whose requests these are, since they run on your subscription. Each also carries account, device and session ids that the model doesn't see. And whatever a client puts in its messages is sent as it is.
 
 ## Known limits
 
@@ -236,7 +238,7 @@ Two effects to know about. Asked who it is or what it can do, Claude may describ
 Scripts/swiftpm.sh test
 ```
 
-`Scripts/swiftpm.sh` runs `swift` with two workarounds for building with the Command Line Tools alone (both are explained in the script). The tests run the gateway against a stand-in for the `claude` command, so they need no sign-in. The app ships as an optimized build, so test that way too: `Scripts/swiftpm.sh test -c release -Xswiftc -enable-testing --scratch-path .build/release-tests`. `CLAUDE_GATEWAY_LIVE_TESTS=1 Scripts/swiftpm.sh test` also reads the model list from your real `claude` command.
+`Scripts/swiftpm.sh` runs `swift` with two workarounds for building with the Command Line Tools alone (both are explained in the script). The tests run the gateway against a stand-in for the `claude` command, so they need no sign-in. The app ships as an optimized build, so test that way too: `Scripts/swiftpm.sh test -c release -Xswiftc -enable-testing --scratch-path .build/release-tests`. `CLAUDE_GATEWAY_LIVE_TESTS=1 Scripts/swiftpm.sh test` also runs your real `claude` command: it reads the model list and the usage, and checks that requests carry no personal details (no tokens used).
 
 ```
 Package.swift
@@ -247,6 +249,7 @@ Sources/GatewayCore/      the gateway, no UI
   Gateway.swift                  routing, access rules, chat completions
   Clients.swift                  who sent a request, and what each client runs
   CLISession.swift               open CLI processes and who shares them
+  PrivacyGuard.swift             keeps personal details out of requests, and checks that
   Models.swift, Stores.swift     model catalog, API keys, log, sessions
 Sources/ClaudeGateway/    the menu bar app (AppKit + SwiftUI)
 Tests/GatewayCoreTests/

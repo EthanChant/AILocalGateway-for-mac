@@ -150,6 +150,19 @@ public enum ClaudeCLI {
         )
     }
 
+    // MARK: Chat requests
+
+    /// The client talks to the model, not to Claude Code: --system-prompt replaces Claude Code's own prompt with the
+    /// client's (empty if it sent none), --tools "" removes every Claude Code tool, and the other flags keep this
+    /// Mac's settings, CLAUDE.md files, skills, MCP servers and saved sessions out.
+    static func chatArguments(model: String, effort: String?, system: String) -> [String] {
+        [
+            "--print", "--model", model, "--system-prompt", system,
+            "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--tools", "",
+            "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+        ] + (effort.map { ["--effort", $0] } ?? [])
+    }
+
     // MARK: Questions to Claude Code itself
 
     /// Ask Claude Code for its model list: the one its own model picker shows, with each model's effort levels.

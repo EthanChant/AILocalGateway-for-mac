@@ -81,6 +81,13 @@ struct OverviewPane: View {
                 if case .failed(let message) = model.serverState {
                     Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
                 }
+                if let problem = model.privacyProblem {
+                    LabeledContent {
+                        Button("Check Again") { model.checkPrivacy() }
+                    } label: {
+                        Label(problem, systemImage: "hand.raised.fill").foregroundStyle(.red)
+                    }
+                }
                 // Uptime and the request count change without the model knowing, so redraw every second.
                 LabeledContent("Serving") {
                     HStack {

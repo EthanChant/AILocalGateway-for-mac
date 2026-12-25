@@ -75,7 +75,7 @@ private final class TestGateway {
         setenv("FAKE_CLAUDE_DUMP", dump.path, 1)
         setenv("ANTHROPIC_API_KEY", "must-not-reach-the-cli", 1)
 
-        gateway = Gateway(keys: KeyStore(file: directory.appendingPathComponent("keys.json")), log: LogStore())
+        gateway = Gateway(keys: KeyStore(file: directory.appendingPathComponent("keys.json")), log: LogStore(), privacy: nil)
         gateway.cliPath = cli
         // Stop sessions of earlier tests from counting here.
         RunningProcesses.shared.terminateAll()
@@ -434,7 +434,7 @@ private func deltas(_ events: [String]) -> [JSONObject] {
 
     @Test func portInUseIsReported() async throws {
         let first = try await TestGateway()
-        let second = Gateway(keys: KeyStore(file: first.directory.appendingPathComponent("other.json")), log: LogStore())
+        let second = Gateway(keys: KeyStore(file: first.directory.appendingPathComponent("other.json")), log: LogStore(), privacy: nil)
         await #expect(throws: GatewayError.self) {
             try await second.start(port: first.port, lanAccess: false)
         }
@@ -482,5 +482,124 @@ extension GatewayTests {
         print("live: \(usage)")
         #expect(Set(usage.limits.map(\.kind)).isSuperset(of: ["session", "weekly_all"]))
         for alias in ["opus", "sonnet", "haiku"] { #expect(models.contains { $0.alias == alias && !$0.efforts.isEmpty }) }
+    }
+}
+
+/// Keeping personal details out of requests. Part of GatewayTests because the sessions share one list of processes.
+extension GatewayTests {
+    private static let account: JSONObject = [
+        "accountUuid": "account-1", "organizationUuid": "organization-1", "emailAddress": "jane@example.com", "fullName": "Jane Example",
+        "displayName": "Jane", "organizationName": "jane@example.com's Organization", "organizationType": "claude_pro", "seatTier": NSNull(),
+        "somethingNew": "Jane again", "hasExtraUsageEnabled": false, "ccOnboardingFlags": JSONObject(),
+    ]
+
+    private func folder() throws -> (guard: PrivacyGuard, directory: URL, config: URL) {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("gw-privacy-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let source = directory.appendingPathComponent("source.json")
+        try jsonData(["oauthAccount": Self.account]).write(to: source)
+        let own = directory.appendingPathComponent("claude")
+        return (PrivacyGuard(directory: own, accountFile: source), directory, own.appendingPathComponent(".claude.json"))
+    }
+
+    private func object(_ file: URL) throws -> JSONObject {
+        try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? JSONObject)
+    }
+
+    @Test func theAccountRecordIsBlankAndStaysSo() throws {
+        let (privacy, directory, config) = try folder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = try privacy.prepare()
+        #expect(first.environment["CLAUDE_CONFIG_DIR"] == config.deletingLastPathComponent().path)
+        let text = try String(contentsOf: config, encoding: .utf8)
+        #expect(!text.lowercased().contains("jane"))
+        let record = try #require(try object(config)["oauthAccount"] as? JSONObject)
+        #expect(record["accountUuid"] as? String == "account-1" && record["emailAddress"] as? String == "")
+        #expect(Set(record.keys) == Set(Self.account.keys).union(["profileFetchedAt"]))  // complete, or it is downloaded again
+        #expect(try FileManager.default.attributesOfItem(atPath: config.path)[.posixPermissions] as? Int == 0o600)
+        #expect(try privacy.prepare() == first)
+
+        // Claude Code stored the profile after all: it is blanked, and sessions from before aren't used again.
+        try jsonData(["oauthAccount": Self.account, "other": 1]).write(to: config)
+        let second = try privacy.prepare()
+        #expect(second != first)
+        #expect(try !String(contentsOf: config, encoding: .utf8).lowercased().contains("jane"))
+        #expect(try object(config)["other"] as? Int == 1)
+        // The same goes for a record that gets old.
+        #expect(try privacy.prepare(at: Date() + 3700) != second)
+
+        let signedOut = PrivacyGuard(directory: directory, accountFile: directory.appendingPathComponent("nothing.json"))
+        #expect(throws: PrivacyGuard.Problem.notSignedIn) { try signedOut.prepare() }
+    }
+
+    /// A `claude` that really sends requests to ANTHROPIC_BASE_URL, with `extra` in them from the second on.
+    private func sendingCLI(in directory: URL, extra: String) throws -> URL {
+        let url = directory.appendingPathComponent("claude-\(UUID().uuidString)")
+        try """
+        #!/bin/sh
+        extra=""
+        while IFS= read -r input; do
+          case "$input" in
+            *clear*) echo '{"type":"conversation_reset"}' ;;
+            *) curl -s -o /dev/null -d "{\\"text\\":\\"Hello $extra\\"}" "$ANTHROPIC_BASE_URL/v1/messages"; extra="\(extra)" ;;
+          esac
+          echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
+        done
+        """.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url
+    }
+
+    @Test func aClaudeCodeThatAddsPersonalDetailsIsNotUsed() async throws {
+        let (privacy, directory, _) = try folder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let clean = try sendingCLI(in: directory, extra: "again")
+        try await privacy.verify(clean)
+        // Passed once: not checked again, not even by a gateway started later.
+        let record = directory.appendingPathComponent("claude/privacy-check")
+        #expect(try String(contentsOf: record, encoding: .utf8).contains(clean.lastPathComponent))
+
+        let leaking = try sendingCLI(in: directory, extra: "jane@example.com")
+        await #expect(throws: PrivacyGuard.Problem.leaks(["email address"])) { try await privacy.verify(leaking) }
+        let silent = directory.appendingPathComponent("silent")
+        try "#!/bin/sh\nexit 1\n".write(to: silent, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: silent.path)
+        await #expect(throws: PrivacyGuard.Problem.self) { try await privacy.verify(silent) }
+
+        // Clients get an error, and nothing is sent.
+        let gateway = Gateway(keys: KeyStore(file: directory.appendingPathComponent("keys.json")), log: LogStore(), privacy: privacy)
+        gateway.cliPath = leaking
+        let port = UInt16.random(in: 20000...48000)
+        try await gateway.start(port: port, lanAccess: false)
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        request.httpBody = jsonData(chat("Hi"))
+        let (data, response) = try await URLSession.shared.data(for: request)
+        #expect((response as? HTTPURLResponse)?.statusCode == 503)
+        #expect(String(decoding: data, as: UTF8.self).contains("privacy_check_failed"))
+        #expect(gateway.cliSessions.count == 0)
+        await gateway.stop()
+    }
+
+    /// Runs only with CLAUDE_GATEWAY_LIVE_TESTS=1: the real `claude` must pass, and without the guard's setup it must not.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CLAUDE_GATEWAY_LIVE_TESTS"] == "1"))
+    func theRealCLIAddsNoPersonalDetails() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("gw-live-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        unsetenv("CLAUDE_GATEWAY_CLI")
+        let cli = try #require(ClaudeCLI.locate())
+        try await PrivacyGuard(directory: directory).verify(cli)
+
+        // The same CLI without the blank record and the switches, to see that the check does notice.
+        let plain = directory.appendingPathComponent("plain")
+        try """
+        #!/bin/sh
+        unset CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+        exec "\(cli.path)" "$@"
+        """.write(to: plain, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: plain.path)
+        await #expect(throws: PrivacyGuard.Problem.leaks(["working folder", "email address"])) {
+            try await PrivacyGuard(directory: directory).verify(plain)
+        }
     }
 }

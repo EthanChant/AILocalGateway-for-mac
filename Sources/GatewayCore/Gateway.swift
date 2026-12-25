@@ -25,13 +25,16 @@ public final class Gateway: @unchecked Sendable {
     /// Earlier turns, for clients that send a session id and only the newest turn.
     private let conversations = SessionStore()
     let cliSessions = CLISessionPool()
+    /// Keeps personal details out of requests. Nil only in tests.
+    private let privacy: PrivacyGuard?
     /// Called if the server stops by itself after starting (for example, the network stack fails).
     public var onFailure: (@Sendable (String) -> Void)?
 
     /// Called after each chat request that Claude answered or refused.
     public var onRequestFinished: (@Sendable () -> Void)?
 
-    public init(keys: KeyStore, log: LogStore, catalog: ModelCatalog = ModelCatalog()) {
+    public init(keys: KeyStore, log: LogStore, catalog: ModelCatalog = ModelCatalog(), privacy: PrivacyGuard?) {
+        self.privacy = privacy
         self.keys = keys
         self.log = log
         self.catalogValue = catalog
@@ -217,15 +220,16 @@ public final class Gateway: @unchecked Sendable {
         }
         cliPath = executable
 
-        // The client talks to the model, not to Claude Code: --system-prompt replaces Claude Code's own prompt
-        // with the client's (empty if it sent none), --tools "" removes every Claude Code tool, and the other
-        // flags keep this Mac's settings, CLAUDE.md files, skills, MCP servers and saved sessions out.
-        var arguments = [
-            "--print", "--model", claude.cliName, "--system-prompt", built.system,
-            "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--tools", "",
-            "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-        ]
-        if let effort { arguments += ["--effort", effort] }
+        let setup: PrivacyGuard.Setup
+        do {
+            setup = try await privacy?.setup(for: executable) ?? PrivacyGuard.Setup()
+        } catch {
+            log.error("503: \(error.localizedDescription)")
+            let code = error as? PrivacyGuard.Problem == .notSignedIn ? "claude_not_signed_in" : "privacy_check_failed"
+            await writer.respond(status: 503, body: OpenAIResponse.error(error.localizedDescription, type: "server_error", code: code))
+            return
+        }
+        let arguments = ClaudeCLI.chatArguments(model: claude.cliName, effort: effort, system: built.system)
 
         var details = [claude.cliName]
         if let effort { details.append("\(effort) effort") }
@@ -248,7 +252,7 @@ public final class Gateway: @unchecked Sendable {
                 conversations.store(history + [["role": "assistant", "content": reply]], for: sessionID)
             }
         )
-        let call = CLICall(key: CLISession.Key(client: Self.sessionOwner(client, request.remote, keySent), executable: executable, arguments: arguments),
+        let call = CLICall(key: CLISession.Key(client: Self.sessionOwner(client, request.remote, keySent), executable: executable, arguments: arguments, setup: setup),
                            message: PromptBuilder.cliInput(for: built))
         let activity = activityStore.begin(client: client, choice: choice, unknownModel: choice.isUnknownName ? requested : nil)
         let outcome = streaming

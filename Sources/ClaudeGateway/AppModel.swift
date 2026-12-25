@@ -76,6 +76,9 @@ final class AppModel {
 
     let log = LogStore()
     let gateway: Gateway
+    private let privacy: PrivacyGuard
+    /// Why requests are blocked, if they are.
+    private(set) var privacyProblem: String?
     private let defaults = UserDefaults.standard
     /// Called when the menu bar icon should change.
     @ObservationIgnored var onStatusChange: (() -> Void)?
@@ -97,11 +100,13 @@ final class AppModel {
             if claude != oldValue && claude.isSignedIn {
                 syncModels()
                 refreshUsage()
+                checkPrivacy()
             }
             if claude.account != oldValue.account { gateway.closeIdleSessions() }
             if claude.account == .signedOut {
                 usage = nil
                 usageProblem = nil
+                privacyProblem = nil
             }
         }
     }
@@ -178,7 +183,8 @@ final class AppModel {
             .appendingPathComponent("Claude Gateway", isDirectory: true)
         let keyStore = KeyStore(file: support.appendingPathComponent("api-keys.json"))
         keys = keyStore.keys
-        gateway = Gateway(keys: keyStore, log: log, catalog: savedCatalog)
+        privacy = PrivacyGuard(directory: support.appendingPathComponent("claude", isDirectory: true))
+        gateway = Gateway(keys: keyStore, log: log, catalog: savedCatalog, privacy: privacy)
         gateway.onFailure = { [weak self] message in
             Task { @MainActor in self?.serverState = .failed(message) }
         }
@@ -287,6 +293,21 @@ final class AppModel {
             claude = found
             gateway.cliPath = found.path
             networkAddresses = lanAddresses()
+        }
+    }
+
+    /// Check a new Claude Code version now, so that the first request needn't wait for it.
+    func checkPrivacy() {
+        guard let cli = claude.path else { return }
+        Task {
+            do {
+                try await privacy.verify(cli)
+                privacyProblem = nil
+                log.info("Privacy check passed: Claude Code adds no personal details to requests")
+            } catch {
+                privacyProblem = error.localizedDescription
+                log.error(error.localizedDescription)
+            }
         }
     }
 

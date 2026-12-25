@@ -12,6 +12,7 @@ final class CLISession: @unchecked Sendable {
         var client: String
         var executable: URL
         var arguments: [String]
+        var setup = PrivacyGuard.Setup()
     }
 
     private enum Phase { case idle, answering, clearing, closed }
@@ -66,7 +67,7 @@ final class CLISession: @unchecked Sendable {
         let output = Pipe(), errors = Pipe()
         process.executableURL = key.executable
         process.arguments = key.arguments
-        process.environment = ClaudeCLI.environment()
+        process.environment = ClaudeCLI.environment().merging(key.setup.environment) { _, new in new }
         process.currentDirectoryURL = ClaudeCLI.workingDirectory
         process.standardInput = input
         process.standardOutput = output
